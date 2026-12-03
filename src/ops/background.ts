@@ -1,0 +1,508 @@
+import { randomBytes } from "node:crypto";
+import type { RemotePlatform, RemoteShell } from "../adapters/types.js";
+import { buildPowerShellInvocation, utf8BytesExpression } from "../adapters/windows.js";
+import { resolveExplicitRemotePath, shellQuote } from "../config/target.js";
+import type { ConnectionPool } from "../transport/pool.js";
+
+export type BackgroundSignal = "TERM" | "KILL" | "INT" | "HUP" | "USR1" | "USR2";
+
+export interface BackgroundJobRecord {
+  jobId: string;
+  target: string;
+  label?: string;
+  platform: RemotePlatform;
+  shell: RemoteShell;
+  cwd: string;
+  command: string;
+  pid: number;
+  controlDir: string;
+  logPath: string;
+  startedAt: string;
+}
+
+export interface BackgroundStartInput {
+  target: string;
+  command: string;
+  cwd: string;
+  shell?: RemoteShell;
+  label?: string;
+}
+
+export interface BackgroundStatusResult {
+  jobId: string;
+  target: string;
+  label?: string;
+  platform: RemotePlatform;
+  cwd: string;
+  command: string;
+  pid: number;
+  startedAt: string;
+  running: boolean;
+  exitCode: number | null;
+  logPath: string;
+  logSizeBytes: number;
+  nextByteOffset: number;
+  output: string;
+}
+
+export interface BackgroundKillResult {
+  jobId: string;
+  target: string;
+  signal: BackgroundSignal;
+  delivered: boolean;
+  alreadyExited: boolean;
+  cleanedUp: boolean;
+}
+
+export class BackgroundJobManager {
+  private readonly jobs = new Map<string, BackgroundJobRecord>();
+
+  listRecords(targetFilter?: string): BackgroundJobRecord[] {
+    const list = [...this.jobs.values()];
+    return targetFilter ? list.filter((j) => j.target === targetFilter) : list;
+  }
+
+  async start(pool: ConnectionPool, input: BackgroundStartInput): Promise<BackgroundJobRecord> {
+    const conn = await pool.acquire({ target: input.target });
+    pool.assertWritable(conn, "ssh_bg_start");
+    const cwd = resolveExplicitRemotePath(
+      conn.environment.platform,
+      input.cwd,
+      conn.environment.home,
+      "cwd",
+    );
+    const jobId = `bg-${randomBytes(6).toString("hex")}`;
+    const startedAt = new Date().toISOString();
+
+    if (conn.environment.platform === "unix") {
+      const shell =
+        input.shell === "bash" || input.shell === "zsh" || input.shell === "sh"
+          ? input.shell
+          : conn.environment.shell;
+
+      const script = `
+cwd=${shellQuote(cwd)}
+[ -d "$cwd" ] || { printf 'Remote cwd does not exist: %s\\n' "$cwd" >&2; exit 66; }
+dir="\${TMPDIR:-/tmp}/ssh-mcp-bg-${jobId}"
+umask 077
+mkdir -m 700 "$dir" || exit 70
+log="$dir/output.log"
+state="$dir/state"
+exit_file="$dir/exit_code"
+runner="$dir/run.sh"
+cat > "$runner" <<'__SSH_MCP_BG_EOF__'
+#!/bin/sh
+dir=$1
+cwd=$2
+shell_bin=$3
+cmd=$4
+cd -- "$cwd" || { printf 'Failed to cd to %s\n' "$cwd" >> "$dir/output.log"; printf '66\n' > "$dir/exit_code"; exit 66; }
+pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d '[:space:]')
+case "$pgid" in ''|*[!0-9]*) mode=tree; target=$$ ;; *) mode=group; target=$pgid ;; esac
+printf '%s %s %s\n' "$mode" "$target" "$$" > "$dir/state.tmp" && mv -f "$dir/state.tmp" "$dir/state"
+"$shell_bin" -c "$cmd" >> "$dir/output.log" 2>&1
+rc=$?
+printf '%s\n' "$rc" > "$dir/exit_code.tmp" && mv -f "$dir/exit_code.tmp" "$dir/exit_code"
+exit "$rc"
+__SSH_MCP_BG_EOF__
+chmod 700 "$runner"
+: > "$log"
+if command -v setsid >/dev/null 2>&1; then
+  setsid "$runner" "$dir" "$cwd" ${shellQuote(shell)} ${shellQuote(input.command)} </dev/null >/dev/null 2>&1 &
+else
+  nohup "$runner" "$dir" "$cwd" ${shellQuote(shell)} ${shellQuote(input.command)} </dev/null >/dev/null 2>&1 &
+fi
+bg_pid=$!
+attempt=0
+while [ ! -r "$state" ] && [ ! -r "$exit_file" ] && [ "$attempt" -lt 40 ]; do
+  attempt=$((attempt + 1))
+  sleep 0.05
+done
+printf '%s\\t%s\\t%s\\n' "$bg_pid" "$dir" "$log"
+`;
+      const res = await conn.client.runChecked(`exec sh -c ${shellQuote(script)}`, {
+        timeoutSeconds: 20,
+      });
+      const [pidStr, controlDir, logPath] = res.stdout.toString("utf8").trim().split("\t");
+      const pid = Number(pidStr);
+      if (!Number.isInteger(pid) || !controlDir || !logPath) {
+        throw new Error(`Unexpected Unix background launch response: ${res.stdout.toString("utf8")}`);
+      }
+      const record: BackgroundJobRecord = {
+        jobId,
+        target: conn.parsed.raw,
+        label: input.label,
+        platform: "unix",
+        shell,
+        cwd,
+        command: input.command,
+        pid,
+        controlDir,
+        logPath,
+        startedAt,
+      };
+      this.jobs.set(jobId, record);
+      return record;
+    }
+
+    // Windows detached PowerShell background job
+    const shell: "pwsh" | "powershell" =
+      input.shell === "pwsh" || input.shell === "powershell"
+        ? input.shell
+        : conn.environment.shell === "pwsh"
+          ? "pwsh"
+          : "powershell";
+    const psExe = shell === "pwsh" ? "pwsh.exe" : "powershell.exe";
+    const runnerScript = [
+      "param([string]$LogPath, [string]$ExitPath)",
+      "$ErrorActionPreference = 'Continue'",
+      "$utf8 = New-Object System.Text.UTF8Encoding($false)",
+      "[Console]::OutputEncoding = $utf8",
+      "$OutputEncoding = $utf8",
+      `Set-Location -LiteralPath (${utf8BytesExpression(cwd)})`,
+      "$global:LASTEXITCODE = 0",
+      "$rc = 0",
+      "try {",
+      `  $cmd = ${utf8BytesExpression(input.command)}`,
+      "  & ([ScriptBlock]::Create($cmd)) *>> $LogPath",
+      "  if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $rc = [int]$global:LASTEXITCODE }",
+      "} catch {",
+      "  [IO.File]::AppendAllText($LogPath, ($_.Exception.Message + [Environment]::NewLine), $utf8)",
+      "  $rc = 1",
+      "}",
+      "[IO.File]::WriteAllText($ExitPath, [string]$rc, $utf8)",
+      "exit $rc",
+    ].join("\n");
+
+    const launcherScript = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = $utf8
+$OutputEncoding = $utf8
+$cwd = ${utf8BytesExpression(cwd)}
+if (-not [IO.Directory]::Exists($cwd)) { throw "Remote cwd does not exist: $cwd" }
+$dir = Join-Path ([IO.Path]::GetTempPath()) 'ssh-mcp-bg-${jobId}'
+[IO.Directory]::CreateDirectory($dir) | Out-Null
+$logPath = Join-Path $dir 'output.log'
+$exitPath = Join-Path $dir 'exit_code'
+$statePath = Join-Path $dir 'state'
+$runnerPath = Join-Path $dir 'run.ps1'
+[IO.File]::WriteAllText($logPath, '', $utf8)
+[IO.File]::WriteAllText($runnerPath, (${utf8BytesExpression(runnerScript)}), $utf8)
+$proc = Start-Process -FilePath '${psExe}' -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-File', $runnerPath, '-LogPath', $logPath, '-ExitPath', $exitPath) -WorkingDirectory $cwd -WindowStyle Hidden -PassThru
+$startedTicks = $proc.StartTime.ToUniversalTime().Ticks
+[IO.File]::WriteAllText($statePath, "$($proc.Id) $startedTicks", $utf8)
+[Console]::Out.WriteLine("$($proc.Id)\`t$dir\`t$logPath")
+`;
+    const res = await conn.client.runChecked(buildPowerShellInvocation(shell, launcherScript), {
+      timeoutSeconds: 20,
+    });
+    const [pidStr, controlDir, logPath] = res.stdout.toString("utf8").trim().split("\t");
+    const pid = Number(pidStr);
+    if (!Number.isInteger(pid) || !controlDir || !logPath) {
+      throw new Error(`Unexpected Windows background launch response: ${res.stdout.toString("utf8")}`);
+    }
+    const record: BackgroundJobRecord = {
+      jobId,
+      target: conn.parsed.raw,
+      label: input.label,
+      platform: "windows",
+      shell,
+      cwd,
+      command: input.command,
+      pid,
+      controlDir,
+      logPath,
+      startedAt,
+    };
+    this.jobs.set(jobId, record);
+    return record;
+  }
+
+  async status(
+    pool: ConnectionPool,
+    jobId: string,
+    options: { tailLines?: number; byteOffset?: number; maxBytes?: number } = {},
+  ): Promise<BackgroundStatusResult> {
+    const record = this.jobs.get(jobId);
+    if (!record) {
+      throw new Error(`Unknown background job_id: ${jobId}`);
+    }
+    const conn = await pool.acquire({ target: record.target });
+    const maxBytes = Math.max(1_024, Math.min(256 * 1024, options.maxBytes ?? 64 * 1024));
+
+    if (record.platform === "unix") {
+      const byteOffset = options.byteOffset !== undefined ? Math.max(0, Math.floor(options.byteOffset)) : -1;
+      const tailLines = Math.max(1, Math.min(2_000, options.tailLines ?? 200));
+
+      const script = `
+dir=${shellQuote(record.controlDir)}
+state="$dir/state"
+exit_file="$dir/exit_code"
+log="$dir/output.log"
+running=0
+exit_code=""
+if [ -r "$exit_file" ]; then
+  IFS= read -r exit_code < "$exit_file" || true
+  running=0
+elif [ -r "$state" ]; then
+  IFS=' ' read -r mode target root < "$state" || true
+  if [ -n "$root" ] && kill -0 "$root" 2>/dev/null; then
+    pstat=$(ps -o stat= -p "$root" 2>/dev/null | tr -d '[:space:]')
+    case "$pstat" in Z*|z*) running=0 ;; *) running=1 ;; esac
+  fi
+fi
+log_size=0
+if [ -f "$log" ]; then
+  log_size=$(wc -c < "$log" | tr -d '[:space:]')
+fi
+printf '%s\\t%s\\t%s\\036' "$running" "$exit_code" "\${log_size:-0}"
+if [ -f "$log" ]; then
+  if [ ${byteOffset} -ge 0 ]; then
+    tail -c +$((${byteOffset} + 1)) "$log" | head -c ${maxBytes}
+  else
+    tail -n ${tailLines} "$log" | tail -c ${maxBytes}
+  fi
+fi
+`;
+      const res = await conn.client.runChecked(`exec sh -c ${shellQuote(script)}`, {
+        timeoutSeconds: 20,
+      });
+      const raw = res.stdout.toString("utf8");
+      const sep = raw.indexOf("\u001e");
+      if (sep === -1) throw new Error("Could not parse Unix background job status");
+      const [runStr, exitStr, sizeStr] = raw.slice(0, sep).split("\t");
+      const output = raw.slice(sep + 1);
+      const logSizeBytes = Number(sizeStr) || 0;
+      const nextByteOffset =
+        byteOffset >= 0
+          ? Math.min(logSizeBytes, byteOffset + Buffer.byteLength(output, "utf8"))
+          : logSizeBytes;
+
+      return {
+        jobId: record.jobId,
+        target: record.target,
+        label: record.label,
+        platform: record.platform,
+        cwd: record.cwd,
+        command: record.command,
+        pid: record.pid,
+        startedAt: record.startedAt,
+        running: runStr === "1",
+        exitCode: exitStr !== undefined && exitStr !== "" && /^-?\d+$/.test(exitStr) ? Number(exitStr) : null,
+        logPath: record.logPath,
+        logSizeBytes,
+        nextByteOffset,
+        output,
+      };
+    }
+
+    // Windows background job status
+    const byteOffset = options.byteOffset !== undefined ? Math.max(0, Math.floor(options.byteOffset)) : -1;
+    const tailLines = Math.max(1, Math.min(2_000, options.tailLines ?? 200));
+    const psScript = `
+$ErrorActionPreference = 'Stop'
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = $utf8
+$dir = ${utf8BytesExpression(record.controlDir)}
+$statePath = Join-Path $dir 'state'
+$exitPath = Join-Path $dir 'exit_code'
+$logPath = Join-Path $dir 'output.log'
+$running = '0'
+$exitCode = ''
+if ([IO.File]::Exists($exitPath)) {
+  $exitCode = [IO.File]::ReadAllText($exitPath).Trim()
+} elseif ([IO.File]::Exists($statePath)) {
+  $parts = [IO.File]::ReadAllText($statePath).Trim() -split ' '
+  $pidVal = 0; $ticks = [long]0
+  if ($parts.Count -eq 2 -and [int]::TryParse($parts[0], [ref]$pidVal) -and [long]::TryParse($parts[1], [ref]$ticks)) {
+    $p = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
+    if ($null -ne $p -and -not $p.HasExited -and $p.StartTime.ToUniversalTime().Ticks -eq $ticks) {
+      $running = '1'
+    }
+  }
+}
+$logSize = [long]0
+$outBytes = New-Object byte[] 0
+if ([IO.File]::Exists($logPath)) {
+  $fs = [IO.File]::Open($logPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+  try {
+    $logSize = $fs.Length
+    if (${byteOffset} -ge 0) {
+      $pos = [Math]::Min($logSize, [long]${byteOffset})
+      $fs.Seek($pos, [IO.SeekOrigin]::Begin) | Out-Null
+      $toRead = [int][Math]::Min([long]${maxBytes}, $logSize - $pos)
+      if ($toRead -gt 0) {
+        $outBytes = New-Object byte[] $toRead
+        [void]$fs.Read($outBytes, 0, $toRead)
+      }
+    } else {
+      $startPos = [Math]::Max([long]0, $logSize - [long]${maxBytes})
+      $fs.Seek($startPos, [IO.SeekOrigin]::Begin) | Out-Null
+      $toRead = [int]($logSize - $startPos)
+      if ($toRead -gt 0) {
+        $buf = New-Object byte[] $toRead
+        [void]$fs.Read($buf, 0, $toRead)
+        $txt = $utf8.GetString($buf)
+        $lines = $txt -split "\`r?\`n"
+        if ($lines.Length -gt ${tailLines}) {
+          $lines = $lines[($lines.Length - ${tailLines})..($lines.Length - 1)]
+        }
+        $outBytes = $utf8.GetBytes(($lines -join "\`n"))
+      }
+    }
+  } finally {
+    $fs.Dispose()
+  }
+}
+$header = "$running\`t$exitCode\`t$logSize" + [char]30
+$stdout = [Console]::OpenStandardOutput()
+$hBytes = $utf8.GetBytes($header)
+$stdout.Write($hBytes, 0, $hBytes.Length)
+if ($outBytes.Length -gt 0) { $stdout.Write($outBytes, 0, $outBytes.Length) }
+`;
+    const res = await conn.client.runChecked(buildPowerShellInvocation(record.shell, psScript), {
+      timeoutSeconds: 20,
+    });
+    const raw = res.stdout.toString("utf8");
+    const sep = raw.indexOf("\u001e");
+    if (sep === -1) throw new Error("Could not parse Windows background job status");
+    const [runStr, exitStr, sizeStr] = raw.slice(0, sep).split("\t");
+    const output = raw.slice(sep + 1);
+    const logSizeBytes = Number(sizeStr) || 0;
+    const nextByteOffset =
+      byteOffset >= 0
+        ? Math.min(logSizeBytes, byteOffset + Buffer.byteLength(output, "utf8"))
+        : logSizeBytes;
+
+    return {
+      jobId: record.jobId,
+      target: record.target,
+      label: record.label,
+      platform: record.platform,
+      cwd: record.cwd,
+      command: record.command,
+      pid: record.pid,
+      startedAt: record.startedAt,
+      running: runStr === "1",
+      exitCode: exitStr !== undefined && exitStr !== "" && /^-?\d+$/.test(exitStr) ? Number(exitStr) : null,
+      logPath: record.logPath,
+      logSizeBytes,
+      nextByteOffset,
+      output,
+    };
+  }
+
+  async kill(
+    pool: ConnectionPool,
+    jobId: string,
+    options: { signal?: BackgroundSignal; cleanup?: boolean } = {},
+  ): Promise<BackgroundKillResult> {
+    const record = this.jobs.get(jobId);
+    if (!record) {
+      throw new Error(`Unknown background job_id: ${jobId}`);
+    }
+    const conn = await pool.acquire({ target: record.target });
+    pool.assertWritable(conn, "ssh_bg_kill");
+    const sig: BackgroundSignal = options.signal ?? "TERM";
+    const cleanup = options.cleanup !== false;
+
+    if (record.platform === "unix") {
+      const script = `
+dir=${shellQuote(record.controlDir)}
+state="$dir/state"
+sig=${sig}
+cleanup_flag=${cleanup ? "1" : "0"}
+delivered=0
+already_exited=0
+if [ -r "$state" ]; then
+  IFS=' ' read -r mode target root < "$state" || true
+  if [ -n "$root" ] && kill -0 "$root" 2>/dev/null; then
+    ok=1
+    if [ "$mode" = group ] && [ -n "$target" ]; then
+      kill -s "$sig" -- "-$target" 2>/dev/null && ok=0 || :
+    fi
+    if [ "$ok" -ne 0 ]; then
+      descs=$(ps -e -o pid= -o ppid= 2>/dev/null | awk -v r="$root" '{p[$1]=$2} END{for(k in p){c=k;h=0;while((c in p)&&c!=r&&c!=1&&h<1000){c=p[c];h++} if(c==r&&k!=r) print k}}')
+      [ -n "$descs" ] && kill -s "$sig" $descs 2>/dev/null && ok=0 || :
+      kill -s "$sig" "$root" 2>/dev/null && ok=0 || :
+    fi
+    [ "$ok" -eq 0 ] && delivered=1
+  else
+    already_exited=1
+  fi
+else
+  already_exited=1
+fi
+cleaned=0
+if [ "$cleanup_flag" = "1" ]; then
+  rm -rf -- "$dir" 2>/dev/null && cleaned=1 || true
+fi
+printf '%s\\t%s\\t%s\\n' "$delivered" "$already_exited" "$cleaned"
+`;
+      const res = await conn.client.runChecked(`exec sh -c ${shellQuote(script)}`, {
+        timeoutSeconds: 15,
+      });
+      const [delStr, exitedStr, cleanedStr] = res.stdout.toString("utf8").trim().split("\t");
+      const cleanedUp = cleanedStr === "1";
+      if (cleanedUp) this.jobs.delete(jobId);
+      return {
+        jobId,
+        target: record.target,
+        signal: sig,
+        delivered: delStr === "1",
+        alreadyExited: exitedStr === "1",
+        cleanedUp,
+      };
+    }
+
+    if (sig !== "TERM" && sig !== "KILL") {
+      throw new Error(`Windows background jobs only support TERM or KILL signals (got ${sig})`);
+    }
+    const psScript = `
+$ErrorActionPreference = 'Stop'
+$dir = ${utf8BytesExpression(record.controlDir)}
+$statePath = Join-Path $dir 'state'
+$delivered = 0
+$alreadyExited = 0
+if ([IO.File]::Exists($statePath)) {
+  $parts = [IO.File]::ReadAllText($statePath).Trim() -split ' '
+  $pidVal = 0; $ticks = [long]0
+  if ($parts.Count -eq 2 -and [int]::TryParse($parts[0], [ref]$pidVal) -and [long]::TryParse($parts[1], [ref]$ticks)) {
+    $p = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
+    if ($null -ne $p -and -not $p.HasExited -and $p.StartTime.ToUniversalTime().Ticks -eq $ticks) {
+      & taskkill.exe /PID $pidVal /T /F 2>$null | Out-Null
+      if ($LASTEXITCODE -eq 0) { $delivered = 1 }
+    } else {
+      $alreadyExited = 1
+    }
+  } else {
+    $alreadyExited = 1
+  }
+} else {
+  $alreadyExited = 1
+}
+$cleaned = 0
+if (${cleanup ? "$true" : "$false"}) {
+  Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+  if (-not [IO.Directory]::Exists($dir)) { $cleaned = 1 }
+}
+[Console]::Out.WriteLine("$delivered\`t$alreadyExited\`t$cleaned")
+`;
+    const res = await conn.client.runChecked(buildPowerShellInvocation(record.shell, psScript), {
+      timeoutSeconds: 15,
+    });
+    const [delStr, exitedStr, cleanedStr] = res.stdout.toString("utf8").trim().split("\t");
+    const cleanedUp = cleanedStr === "1";
+    if (cleanedUp) this.jobs.delete(jobId);
+    return {
+      jobId,
+      target: record.target,
+      signal: sig,
+      delivered: delStr === "1",
+      alreadyExited: exitedStr === "1",
+      cleanedUp,
+    };
+  }
+}

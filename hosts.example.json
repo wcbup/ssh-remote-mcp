@@ -1,0 +1,24 @@
+{
+  "defaultSshConfig": "~/.ssh/config",
+  "defaultTransport": "auto",
+  "idleTimeoutSeconds": 900,
+  "auditLogPath": "~/.config/ssh-remote-mcp/audit.jsonl",
+  "allowHosts": [],
+  "denyHosts": [],
+  "hosts": {
+    "prod-readonly-example": {
+      "description": "Production host restricted to read/search/download only",
+      "readOnly": true,
+      "transport": "ssh2"
+    },
+    "password-host-example": {
+      "description": "Host authenticated via password from environment variable",
+      "password": "env:MY_HOST_SSH_PASSWORD",
+      "transport": "ssh2"
+    },
+    "proxycommand-host-example": {
+      "description": "Host using OpenSSH ProxyCommand (e.g. cloudflared / SSM)",
+      "transport": "openssh"
+    }
+  }
+}

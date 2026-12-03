@@ -1,0 +1,824 @@
+import ssh2, {
+  type Client as RawSsh2Client,
+  type ClientChannel,
+  type SFTPWrapper,
+} from "ssh2";
+import {
+  resolveSsh2Connection,
+  type ResolvedSsh2Connection,
+  type ResolvedSsh2Endpoint,
+  type Ssh2ConfigResolverOptions,
+} from "../config/ssh-config.js";
+import { SshCompletionFrameFilter } from "./completion.js";
+import {
+  InFlightTransportError,
+  SftpUnavailableError,
+  Ssh2ConnectionError,
+  type SshClientOptions,
+  type SshDisconnectListener,
+  type SshRemoteClient,
+  type SshRunOptions,
+  type SshRunResult,
+} from "./types.js";
+
+const { Client } = ssh2;
+
+function boundedErrorText(buffer: Buffer): string {
+  const text = buffer.toString("utf8").trim();
+  return text.length <= 4_000 ? text : `${text.slice(0, 4_000)}…`;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isRecoverableAgentError(error: Error): boolean {
+  return (error as Error & { level?: unknown }).level === "agent";
+}
+
+function isAuthErrorObject(error: unknown): boolean {
+  if (error && typeof error === "object") {
+    const level = (error as { level?: unknown }).level;
+    if (level === "client-authentication") return true;
+  }
+  const msg = errorText(error);
+  return /all configured authentication methods failed|authentication failed/i.test(msg);
+}
+
+export interface Ssh2ClientDependencies {
+  createClient?: () => RawSsh2Client;
+  resolveConnection?: typeof resolveSsh2Connection;
+  resolverOptions?: Ssh2ConfigResolverOptions;
+  maxChannels?: number;
+  terminationGraceMs?: number;
+}
+
+interface ChannelWaiter {
+  resolve: (release: () => void) => void;
+  reject: (error: Error) => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+}
+
+export class Ssh2Client implements SshRemoteClient {
+  readonly options: Readonly<SshClientOptions>;
+  readonly transport = "ssh2" as const;
+  readonly reusesConnection = true;
+
+  private readonly createClient: () => RawSsh2Client;
+  private readonly resolveConnection: typeof resolveSsh2Connection;
+  private readonly resolverOptions: Ssh2ConfigResolverOptions;
+  private readonly maxChannels: number;
+  private readonly terminationGraceMs: number;
+
+  private readonly channels = new Set<ClientChannel>();
+  private readonly tunnelChannels = new Set<ClientChannel>();
+  private readonly connectionClients = new Set<RawSsh2Client>();
+  private readonly connectingClients = new Set<RawSsh2Client>();
+  private readonly channelWaiters: ChannelWaiter[] = [];
+  private readonly disconnectListeners = new Set<SshDisconnectListener>();
+
+  private connection?: RawSsh2Client;
+  private connectPromise?: Promise<RawSsh2Client>;
+  private activeChannels = 0;
+  private warningList: string[] = [];
+  private resolvedMeta?: { hostLabel: string; host: string; port: number; username: string };
+  private disposed = false;
+
+  constructor(options: SshClientOptions, dependencies: Ssh2ClientDependencies = {}) {
+    this.options = { ...options };
+    this.createClient = dependencies.createClient ?? (() => new Client());
+    this.resolveConnection = dependencies.resolveConnection ?? resolveSsh2Connection;
+    this.resolverOptions = dependencies.resolverOptions ?? {};
+    this.maxChannels = dependencies.maxChannels ?? 8;
+    this.terminationGraceMs = dependencies.terminationGraceMs ?? 1_500;
+    if (!Number.isInteger(this.maxChannels) || this.maxChannels < 1 || this.maxChannels > 64) {
+      throw new Error("ssh2 maxChannels must be an integer from 1 to 64");
+    }
+    if (
+      !Number.isInteger(this.terminationGraceMs)
+      || this.terminationGraceMs < 1
+      || this.terminationGraceMs > 30_000
+    ) {
+      throw new Error("ssh2 terminationGraceMs must be an integer from 1 to 30000");
+    }
+  }
+
+  get compatibilityWarnings(): readonly string[] {
+    return this.warningList;
+  }
+
+  get resolvedEndpoint(): Readonly<{ hostLabel: string; host: string; port: number; username: string }> | undefined {
+    return this.resolvedMeta;
+  }
+
+  isConnected(): boolean {
+    return !this.disposed && this.connection !== undefined;
+  }
+
+  async connect(): Promise<void> {
+    await this.ensureConnection();
+  }
+
+  onDisconnect(listener: SshDisconnectListener): () => void {
+    this.disconnectListeners.add(listener);
+    return () => this.disconnectListeners.delete(listener);
+  }
+
+  private notifyDisconnect(error: Error): void {
+    for (const listener of [...this.disconnectListeners]) {
+      try {
+        listener(error);
+      } catch {
+        // Ignore observer failures.
+      }
+    }
+  }
+
+  private invalidateConnection(source?: RawSsh2Client): void {
+    if (source && !this.connectionClients.has(source)) return;
+    this.connection = undefined;
+    const clients = [...this.connectionClients, ...this.connectingClients];
+    this.connectionClients.clear();
+    this.connectingClients.clear();
+    for (const channel of this.tunnelChannels) {
+      try {
+        channel.close();
+      } catch {}
+    }
+    this.tunnelChannels.clear();
+    for (const client of clients) {
+      if (client === source) continue;
+      try {
+        client.destroy();
+      } catch {}
+    }
+  }
+
+  private connectEndpoint(
+    endpoint: ResolvedSsh2Endpoint,
+    socket?: ClientChannel,
+  ): Promise<RawSsh2Client> {
+    if (this.disposed) return Promise.reject(new Error("SSH client is closed"));
+    const client = this.createClient();
+    this.connectingClients.add(client);
+    return new Promise<RawSsh2Client>((resolvePromise, reject) => {
+      let ready = false;
+      let settled = false;
+      let setupTimeout: ReturnType<typeof setTimeout> | undefined;
+
+      const rejectSetup = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (setupTimeout) clearTimeout(setupTimeout);
+        this.connectingClients.delete(client);
+        try {
+          client.destroy();
+        } catch {}
+        const verification = endpoint.verification.rejection;
+        const detail = verification ?? errorText(error);
+        const isAuthFailure = !verification && isAuthErrorObject(error);
+        reject(
+          new Ssh2ConnectionError(
+            `ssh2 connection to ${endpoint.hostLabel} failed: ${detail}`,
+            { cause: error, isAuthFailure },
+          ),
+        );
+      };
+
+      const onError = (error: Error) => {
+        if (ready || isRecoverableAgentError(error)) return;
+        rejectSetup(error);
+      };
+
+      const onClose = () => {
+        this.connectingClients.delete(client);
+        const established = this.connectionClients.has(client);
+        if (established) this.invalidateConnection(client);
+        if (!ready) {
+          rejectSetup(new Error("connection closed before authentication completed"));
+        } else if (established && !this.disposed) {
+          this.notifyDisconnect(
+            new Ssh2ConnectionError(`ssh2 connection to ${endpoint.hostLabel} closed`),
+          );
+        }
+      };
+
+      client.on("error", onError);
+      client.on("close", onClose);
+      client.once("ready", () => {
+        if (settled) return;
+        if (this.disposed) {
+          rejectSetup(new Error("SSH client is closed"));
+          return;
+        }
+        ready = true;
+        settled = true;
+        if (setupTimeout) clearTimeout(setupTimeout);
+        this.connectingClients.delete(client);
+        this.connectionClients.add(client);
+        resolvePromise(client);
+      });
+
+      const timeoutMilliseconds = Math.max(1_000, endpoint.config.readyTimeout ?? 10_000);
+      setupTimeout = setTimeout(() => {
+        rejectSetup(new Error(`authentication setup timed out after ${timeoutMilliseconds}ms`));
+      }, timeoutMilliseconds);
+      setupTimeout.unref?.();
+
+      try {
+        client.connect(socket ? { ...endpoint.config, sock: socket } : endpoint.config);
+      } catch (error) {
+        rejectSetup(error);
+      }
+    });
+  }
+
+  private openForward(
+    client: RawSsh2Client,
+    from: ResolvedSsh2Endpoint,
+    to: ResolvedSsh2Endpoint,
+  ): Promise<ClientChannel> {
+    if (this.disposed) return Promise.reject(new Error("SSH client is closed"));
+    const host = to.host;
+    const port = to.port;
+    if (!host || port < 1 || port > 65_535) {
+      return Promise.reject(new Ssh2ConnectionError(`Invalid ProxyJump destination ${to.hostLabel}`));
+    }
+    const timeoutMilliseconds = Math.max(1_000, to.config.readyTimeout ?? 10_000);
+    return new Promise<ClientChannel>((resolvePromise, reject) => {
+      let settled = false;
+      const finishReject = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        reject(
+          new Ssh2ConnectionError(
+            `ssh2 ProxyJump through ${from.hostLabel} could not forward to ${to.hostLabel}: ${errorText(error)}. `
+              + "Ensure the jump server permits TCP forwarding to this destination.",
+            { cause: error },
+          ),
+        );
+      };
+      const timeout = setTimeout(() => {
+        finishReject(new Error("forwarding request timed out"));
+      }, timeoutMilliseconds);
+      timeout.unref?.();
+      try {
+        client.forwardOut("127.0.0.1", 0, host, port, (error, channel) => {
+          if (error) {
+            finishReject(error);
+            return;
+          }
+          if (settled || this.disposed || !this.connectionClients.has(client)) {
+            try {
+              channel?.close();
+            } catch {}
+            if (!settled) finishReject(new Error("jump connection closed"));
+            return;
+          }
+          settled = true;
+          clearTimeout(timeout);
+          channel.on("error", () => {});
+          this.tunnelChannels.add(channel);
+          resolvePromise(channel);
+        });
+      } catch (error) {
+        finishReject(error);
+      }
+    });
+  }
+
+  private async openConnection(): Promise<RawSsh2Client> {
+    let resolved: ResolvedSsh2Connection;
+    try {
+      resolved = await this.resolveConnection(this.options, this.resolverOptions);
+    } catch (error) {
+      if (error instanceof Error) throw error;
+      throw new Ssh2ConnectionError(`Could not resolve ssh2 configuration: ${String(error)}`);
+    }
+    if (this.disposed) throw new Error("SSH client is closed");
+
+    const jumps = [...(resolved.proxyJumps ?? [])];
+    this.warningList = [
+      ...jumps.flatMap((jump, index) =>
+        jump.warnings.map((w) => `ProxyJump ${index + 1} (${jump.hostLabel}): ${w}`),
+      ),
+      ...resolved.warnings,
+    ];
+    this.resolvedMeta = {
+      hostLabel: resolved.hostLabel,
+      host: resolved.host,
+      port: resolved.port,
+      username: resolved.username,
+    };
+
+    const endpoints: ResolvedSsh2Endpoint[] = [...jumps, resolved];
+    const clients: RawSsh2Client[] = [];
+    let socket: ClientChannel | undefined;
+    try {
+      for (let index = 0; index < endpoints.length; index++) {
+        const endpoint = endpoints[index]!;
+        const client = await this.connectEndpoint(endpoint, socket);
+        clients.push(client);
+        const next = endpoints[index + 1];
+        if (next) socket = await this.openForward(client, endpoint, next);
+      }
+      if (this.disposed) throw new Error("SSH client is closed");
+      if (clients.some((client) => !this.connectionClients.has(client))) {
+        throw new Ssh2ConnectionError("SSH connection chain closed during setup");
+      }
+      const finalClient = clients.at(-1)!;
+      this.connection = finalClient;
+      return finalClient;
+    } catch (error) {
+      this.invalidateConnection();
+      throw error;
+    }
+  }
+
+  private ensureConnection(): Promise<RawSsh2Client> {
+    if (this.disposed) return Promise.reject(new Error("SSH client is closed"));
+    if (this.connection) return Promise.resolve(this.connection);
+    if (this.connectPromise) return this.connectPromise;
+    const pending = this.openConnection();
+    this.connectPromise = pending;
+    void pending
+      .finally(() => {
+        if (this.connectPromise === pending) this.connectPromise = undefined;
+      })
+      .catch(() => {});
+    return pending;
+  }
+
+  private acquireChannel(signal?: AbortSignal): Promise<() => void> {
+    if (this.disposed) return Promise.reject(new Error("SSH client is closed"));
+    if (signal?.aborted) return Promise.reject(new Error("aborted"));
+    if (this.activeChannels < this.maxChannels) {
+      this.activeChannels++;
+      return Promise.resolve(this.makeRelease());
+    }
+    return new Promise((resolvePromise, reject) => {
+      const waiter: ChannelWaiter = { resolve: resolvePromise, reject, signal };
+      if (signal) {
+        waiter.onAbort = () => {
+          const index = this.channelWaiters.indexOf(waiter);
+          if (index >= 0) this.channelWaiters.splice(index, 1);
+          reject(new Error("aborted"));
+        };
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      this.channelWaiters.push(waiter);
+    });
+  }
+
+  private makeRelease(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      while (this.channelWaiters.length > 0) {
+        const waiter = this.channelWaiters.shift()!;
+        if (waiter.onAbort) waiter.signal?.removeEventListener("abort", waiter.onAbort);
+        if (waiter.signal?.aborted) {
+          waiter.reject(new Error("aborted"));
+          continue;
+        }
+        waiter.resolve(this.makeRelease());
+        return;
+      }
+      this.activeChannels--;
+    };
+  }
+
+  async withSftp<T>(
+    fn: (sftp: SFTPWrapper) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (this.disposed) throw new Error("SSH client is closed");
+    if (signal?.aborted) throw new Error("aborted");
+
+    const release = await this.acquireChannel(signal);
+    let connection: RawSsh2Client;
+    try {
+      connection = await this.ensureConnection();
+    } catch (error) {
+      release();
+      throw error;
+    }
+
+    let sftp: SFTPWrapper;
+    try {
+      sftp = await new Promise<SFTPWrapper>((resolvePromise, reject) => {
+        let settled = false;
+        const onClose = () => {
+          if (settled) return;
+          settled = true;
+          reject(new Ssh2ConnectionError("ssh2 connection closed before SFTP session opened"));
+        };
+        connection.once("close", onClose);
+        try {
+          connection.sftp((err, wrapper) => {
+            connection.removeListener("close", onClose);
+            if (settled) {
+              try {
+                wrapper?.end();
+              } catch {}
+              return;
+            }
+            settled = true;
+            if (err || !wrapper) {
+              reject(
+                new SftpUnavailableError(
+                  `SFTP subsystem unavailable: ${err ? err.message : "no SFTP wrapper"}`,
+                  { cause: err },
+                ),
+              );
+              return;
+            }
+            resolvePromise(wrapper);
+          });
+        } catch (err) {
+          connection.removeListener("close", onClose);
+          settled = true;
+          reject(new SftpUnavailableError(`SFTP failed to start: ${errorText(err)}`, { cause: err }));
+        }
+      });
+    } catch (error) {
+      release();
+      throw error;
+    }
+
+    try {
+      return await fn(sftp);
+    } finally {
+      try {
+        sftp.end();
+      } catch {}
+      release();
+    }
+  }
+
+  async run(command: string, options: SshRunOptions = {}): Promise<SshRunResult> {
+    if (this.disposed) throw new Error("SSH client is closed");
+    if (options.signal?.aborted) throw new Error("aborted");
+    if (
+      options.timeoutSeconds !== undefined
+      && (!Number.isFinite(options.timeoutSeconds) || options.timeoutSeconds <= 0)
+    ) {
+      throw new Error("SSH timeout must be a positive number of seconds");
+    }
+
+    const completionFilter = options.completion
+      ? new SshCompletionFrameFilter(options.completion)
+      : undefined;
+    const maxOutputBytes = options.maxOutputBytes;
+
+    const release = await this.acquireChannel(options.signal);
+    let connection: RawSsh2Client;
+    try {
+      connection = await this.ensureConnection();
+    } catch (error) {
+      release();
+      throw error;
+    }
+    if (options.signal?.aborted) {
+      release();
+      throw new Error("aborted");
+    }
+
+    return new Promise<SshRunResult>((resolvePromise, reject) => {
+      const stdout: Buffer[] = [];
+      const stderr: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      let stdoutTruncated = false;
+      let stderrTruncated = false;
+      let stream: ClientChannel | undefined;
+      let inFlight = false;
+      let exitCode: number | null = null;
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      let forceCloseHandle: ReturnType<typeof setTimeout> | undefined;
+      let completionHandle: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      let settled = false;
+      let terminationRequested = false;
+      let terminationApplied = false;
+      let completionMatched = false;
+      let completionExitCode: number | null = null;
+
+      const emitStdout = (data: Buffer): void => {
+        if (data.length === 0) return;
+        if (options.captureOutput !== false) {
+          if (maxOutputBytes !== undefined) {
+            const remaining = maxOutputBytes - stdoutBytes;
+            if (remaining > 0) {
+              const slice = data.length > remaining ? data.subarray(0, remaining) : data;
+              stdout.push(slice);
+              stdoutBytes += slice.length;
+              if (data.length > remaining) stdoutTruncated = true;
+            } else {
+              stdoutTruncated = true;
+            }
+          } else {
+            stdout.push(data);
+            stdoutBytes += data.length;
+          }
+        }
+        options.onStdout?.(data);
+      };
+
+      const emitStderr = (data: Buffer): void => {
+        if (data.length === 0) return;
+        if (options.captureOutput !== false) {
+          if (maxOutputBytes !== undefined) {
+            const remaining = maxOutputBytes - stderrBytes;
+            if (remaining > 0) {
+              const slice = data.length > remaining ? data.subarray(0, remaining) : data;
+              stderr.push(slice);
+              stderrBytes += slice.length;
+              if (data.length > remaining) stderrTruncated = true;
+            } else {
+              stderrTruncated = true;
+            }
+          } else {
+            stderr.push(data);
+            stderrBytes += data.length;
+          }
+        }
+        options.onStderr?.(data);
+      };
+
+      const processStderr = (data: Buffer): void => {
+        if (!completionFilter) {
+          emitStderr(data);
+          return;
+        }
+        const filtered = completionFilter.push(data);
+        emitStderr(filtered.data);
+        if (filtered.completion) {
+          requestCompletion(filtered.completion.exitCode);
+        }
+      };
+
+      const flushCompletion = (discardPartialFrame = false): void => {
+        if (completionFilter) {
+          emitStderr(completionFilter.flush(discardPartialFrame));
+        }
+      };
+
+      const cleanup = () => {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+        if (forceCloseHandle) clearTimeout(forceCloseHandle);
+        if (completionHandle) clearTimeout(completionHandle);
+        options.signal?.removeEventListener("abort", onAbort);
+        connection.removeListener("close", onConnectionClose);
+        if (stream) this.channels.delete(stream);
+        release();
+      };
+
+      const finishReject = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        flushCompletion(true);
+        try {
+          stream?.close();
+        } catch {}
+        cleanup();
+        reject(error);
+      };
+
+      const finishResolve = (resolvedExitCode: number | null) => {
+        if (settled) return;
+        flushCompletion();
+        settled = true;
+        cleanup();
+        if (options.signal?.aborted) {
+          reject(new Error("aborted"));
+          return;
+        }
+        if (timedOut) {
+          reject(new Error(`timeout:${options.timeoutSeconds}`));
+          return;
+        }
+        resolvePromise({
+          stdout: Buffer.concat(stdout),
+          stderr: Buffer.concat(stderr),
+          exitCode: resolvedExitCode,
+          stdoutTruncated,
+          stderrTruncated,
+        });
+      };
+
+      function requestCompletion(remoteExitCode: number | null): void {
+        if (settled || completionMatched || !options.completion) return;
+        completionMatched = true;
+        completionExitCode = remoteExitCode;
+        completionHandle = setTimeout(() => {
+          if (settled || options.signal?.aborted || timedOut) return;
+          try {
+            stream?.close();
+          } catch {}
+          try {
+            stream?.destroy();
+          } catch {}
+          finishResolve(completionExitCode ?? exitCode);
+        }, options.completion.graceMs);
+        completionHandle.unref?.();
+      }
+
+      const cancellationError = (): Error =>
+        options.signal?.aborted
+          ? new Error("aborted")
+          : timedOut
+            ? new Error(`timeout:${options.timeoutSeconds}`)
+            : new Error("SSH command cancellation did not close the channel");
+
+      const forceTermination = () => {
+        if (settled) return;
+        try {
+          stream?.signal("KILL");
+        } catch {}
+        try {
+          stream?.close();
+        } catch {}
+        try {
+          stream?.destroy();
+        } catch {}
+        finishReject(cancellationError());
+        try {
+          connection.destroy();
+        } catch {}
+        this.invalidateConnection(connection);
+      };
+
+      const applyTermination = () => {
+        if (!stream || terminationApplied) return;
+        terminationApplied = true;
+        try {
+          stream.signal("TERM");
+        } catch {}
+      };
+
+      const requestTermination = () => {
+        if (!terminationRequested) {
+          terminationRequested = true;
+          forceCloseHandle = setTimeout(forceTermination, this.terminationGraceMs);
+          forceCloseHandle.unref?.();
+        }
+        applyTermination();
+      };
+
+      const onAbort = () => requestTermination();
+      const onConnectionClose = () => {
+        if (terminationRequested) {
+          finishReject(cancellationError());
+          return;
+        }
+        if (inFlight) {
+          finishReject(
+            new InFlightTransportError(
+              "SSH connection dropped while an operation was already in flight; inspect remote state before retrying.",
+            ),
+          );
+          return;
+        }
+        finishReject(new Ssh2ConnectionError("ssh2 connection closed before command started"));
+      };
+
+      connection.once("close", onConnectionClose);
+      if (options.timeoutSeconds !== undefined) {
+        timeoutHandle = setTimeout(() => {
+          timedOut = true;
+          requestTermination();
+        }, options.timeoutSeconds * 1_000);
+        timeoutHandle.unref?.();
+      }
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        connection.exec(command, (error, channel) => {
+          if (error) {
+            finishReject(
+              new Ssh2ConnectionError(`Could not open an ssh2 command channel: ${error.message}`, {
+                cause: error,
+              }),
+            );
+            return;
+          }
+          if (settled) {
+            channel.on("error", () => {});
+            try {
+              channel.close();
+            } catch {}
+            try {
+              channel.destroy();
+            } catch {}
+            return;
+          }
+          stream = channel;
+          inFlight = true;
+          this.channels.add(channel);
+
+          channel.on("data", (chunk: Buffer | string) => {
+            const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            emitStdout(data);
+          });
+          channel.stderr.on("data", (chunk: Buffer | string) => {
+            const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            processStderr(data);
+          });
+          channel.on("exit", (code: number | null) => {
+            exitCode = typeof code === "number" ? code : null;
+          });
+          channel.once("error", (streamError: Error) => finishReject(streamError));
+          channel.once("close", () => {
+            finishResolve(completionMatched ? completionExitCode ?? exitCode : exitCode);
+          });
+          channel.on("error", () => {});
+          channel.end(options.input);
+          if (options.signal?.aborted || timedOut || terminationRequested) {
+            requestTermination();
+          }
+        });
+      } catch (error) {
+        finishReject(
+          new Ssh2ConnectionError(`Could not execute an ssh2 command: ${errorText(error)}`, {
+            cause: error,
+          }),
+        );
+      }
+    });
+  }
+
+  async runChecked(command: string, options?: SshRunOptions): Promise<SshRunResult> {
+    const result = await this.run(command, options);
+    if (result.exitCode === 0) return result;
+    const detail = boundedErrorText(result.stderr);
+    throw new Error(
+      `SSH command failed (${result.exitCode ?? "signal"})${detail ? `: ${detail}` : ""}`,
+    );
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.disconnectListeners.clear();
+    for (const waiter of this.channelWaiters.splice(0)) {
+      if (waiter.onAbort) waiter.signal?.removeEventListener("abort", waiter.onAbort);
+      waiter.reject(new Error("SSH client is closed"));
+    }
+    for (const channel of this.channels) {
+      try {
+        channel.close();
+      } catch {}
+    }
+    this.channels.clear();
+
+    const clients = [...new Set([...this.connectionClients, ...this.connectingClients])];
+    this.connection = undefined;
+    this.connectionClients.clear();
+    this.connectingClients.clear();
+    for (const channel of this.tunnelChannels) {
+      try {
+        channel.close();
+      } catch {}
+    }
+    this.tunnelChannels.clear();
+    if (clients.length === 0) return;
+
+    await new Promise<void>((resolvePromise) => {
+      const pending = new Set(clients);
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        resolvePromise();
+      };
+      const timeout = setTimeout(() => {
+        for (const client of pending) {
+          try {
+            client.destroy();
+          } catch {}
+        }
+        finish();
+      }, 1_000);
+      timeout.unref?.();
+      for (const client of clients) {
+        client.once("close", () => {
+          pending.delete(client);
+          if (pending.size === 0) finish();
+        });
+      }
+      for (const client of [...clients].reverse()) {
+        try {
+          client.end();
+        } catch {
+          pending.delete(client);
+        }
+      }
+      if (pending.size === 0) finish();
+    });
+  }
+}

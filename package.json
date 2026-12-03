@@ -1,0 +1,47 @@
+{
+  "name": "ssh-remote-mcp",
+  "version": "0.1.0",
+  "description": "Production-grade SSH MCP server for coding agents: multi-host connection pool, Unix/Windows remote adapters, atomic file editing, streaming upload/download, and detached background jobs",
+  "type": "module",
+  "main": "./dist/index.js",
+  "bin": {
+    "ssh-remote-mcp": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "start": "node ./dist/index.js"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ssh",
+    "sftp",
+    "remote",
+    "coding-agent",
+    "antigravity"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.0",
+    "diff": "^8.0.2",
+    "ssh2": "^1.17.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ssh2": "^1.15.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}

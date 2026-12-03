@@ -1,0 +1,1015 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
+import { AuditLogger } from "./audit/logger.js";
+import { listSshConfigAliases } from "./config/ssh-config.js";
+import { resolveExplicitRemotePath } from "./config/target.js";
+import { BackgroundJobManager } from "./ops/background.js";
+import { editRemoteFile, readRemoteFile, writeRemoteFile } from "./ops/file-ops.js";
+import { downloadFromRemote, uploadToRemote } from "./ops/transfer.js";
+import { ConnectionPool, type ConnectionPoolOptions } from "./transport/pool.js";
+import { InFlightTransportError } from "./transport/types.js";
+
+export const SERVER_NAME = "ssh-remote-mcp";
+export const SERVER_VERSION = "0.1.0";
+
+export interface SshMcpServerContext {
+  server: McpServer;
+  pool: ConnectionPool;
+  bgManager: BackgroundJobManager;
+  audit: AuditLogger;
+  dispose: () => Promise<void>;
+}
+
+const TARGET_DESC =
+  "SSH target as configured host alias, host, user@host, user@host:port, or [ipv6]:port. Never include remote paths in target.";
+const REMOTE_PATH_DESC =
+  "Explicit remote absolute path (e.g. /etc/nginx/nginx.conf or C:\\Services\\app.json) or home-relative ~/... path. Bare relative paths are rejected.";
+const REMOTE_CWD_DESC =
+  "Required remote working directory: explicit absolute path (e.g. /srv/app or C:\\Services\\app) or '~' for system-wide commands. Command aborts if cwd does not exist.";
+
+function parseOctalMode(mode?: string): number | undefined {
+  if (mode === undefined || mode === "") return undefined;
+  const trimmed = mode.trim();
+  if (!/^0?[0-7]{3,4}$/.test(trimmed)) {
+    throw new Error(`Invalid Unix octal mode ${JSON.stringify(mode)} (example: "0644" or "0755")`);
+  }
+  return parseInt(trimmed, 8);
+}
+
+function okJson(payload: unknown): CallToolResult {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+  };
+}
+
+function okText(text: string): CallToolResult {
+  return {
+    content: [{ type: "text", text }],
+  };
+}
+
+export function createSshMcpServer(
+  options: {
+    pool?: ConnectionPool;
+    poolOptions?: ConnectionPoolOptions;
+    auditLogger?: AuditLogger;
+  } = {},
+): SshMcpServerContext {
+  const pool = options.pool ?? new ConnectionPool(options.poolOptions);
+  const bgManager = new BackgroundJobManager();
+  const audit =
+    options.auditLogger
+    ?? new AuditLogger(
+      pool.policyStore.auditLogPath,
+      (text) => pool.policyStore.redact(text),
+    );
+
+  const server = new McpServer({
+    name: SERVER_NAME,
+    version: SERVER_VERSION,
+  });
+
+  async function runTool(
+    toolName: string,
+    target: string | undefined,
+    summary: Record<string, unknown>,
+    fn: () => Promise<CallToolResult>,
+  ): Promise<CallToolResult> {
+    const started = Date.now();
+    try {
+      const result = await fn();
+      audit.log({
+        tool: toolName,
+        target,
+        ok: true,
+        durationMs: Date.now() - started,
+        summary,
+      });
+      return result;
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      const safeMessage = pool.policyStore.redact(rawMessage);
+      const prefix =
+        error instanceof InFlightTransportError
+          ? `[${error.code}] `
+          : "";
+      audit.log({
+        tool: toolName,
+        target,
+        ok: false,
+        durationMs: Date.now() - started,
+        summary,
+        error: `${prefix}${safeMessage}`,
+      });
+      return {
+        isError: true,
+        content: [{ type: "text", text: `${prefix}${safeMessage}` }],
+      };
+    }
+  }
+
+  // 1. ssh_hosts
+  server.registerTool(
+    "ssh_hosts",
+    {
+      title: "List SSH Hosts and Active Connections",
+      description:
+        "List SSH host aliases from ~/.ssh/config, local policy entries (read-only flags, descriptions, whether credentials are configured), and currently active pooled connections.",
+      inputSchema: {
+        ssh_config: z
+          .string()
+          .optional()
+          .describe("Optional alternate local OpenSSH config file path"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      runTool("ssh_hosts", undefined, { ssh_config: args.ssh_config }, async () => {
+        const sshConfigAliases = listSshConfigAliases(
+          args.ssh_config ?? pool.policyStore.defaultSshConfig,
+        );
+        const policyHosts = pool.policyStore.listConfiguredHosts();
+        const activeConnections = pool.listConnections();
+        return okJson({
+          sshConfigAliases,
+          policyHosts,
+          activeConnections,
+        });
+      }),
+  );
+
+  // 2. ssh_connect
+  server.registerTool(
+    "ssh_connect",
+    {
+      title: "Connect or Probe SSH Target",
+      description:
+        "Explicitly establish, reconnect, or health-probe a pooled SSH connection. Returns remote OS platform, shell, home directory, active transport, read-only status, and latency. Note: other SSH tools also auto-connect lazily.",
+      inputSchema: {
+        target: z.string().min(1).describe(TARGET_DESC),
+        transport: z
+          .enum(["auto", "ssh2", "openssh"])
+          .optional()
+          .describe("Override transport engine (default: auto)"),
+        shell: z
+          .enum(["auto", "bash", "zsh", "sh", "pwsh", "powershell"])
+          .optional()
+          .describe("Override remote shell detection (default: auto)"),
+        ssh_config: z
+          .string()
+          .optional()
+          .describe("Optional alternate local OpenSSH config file path"),
+        reconnect: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Force closing any existing pooled connection and establish a fresh one"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      runTool(
+        "ssh_connect",
+        args.target,
+        { transport: args.transport, shell: args.shell, reconnect: args.reconnect },
+        async () => {
+          const t0 = Date.now();
+          const conn = await pool.acquire({
+            target: args.target,
+            transport: args.transport,
+            shell: args.shell,
+            sshConfig: args.ssh_config,
+            forceReconnect: args.reconnect,
+          });
+          // Live reachability probe on already-pooled connection when not forcing reconnect
+          if (!args.reconnect) {
+            await conn.adapter.stat(conn.environment.home);
+          }
+          return okJson({
+            connected: true,
+            target: conn.parsed.raw,
+            poolKey: conn.key,
+            platform: conn.environment.platform,
+            shell: conn.environment.shell,
+            home: conn.environment.home,
+            transport: conn.client.transport,
+            reusesConnection: conn.client.reusesConnection,
+            readOnly: conn.policy.readOnly,
+            latencyMs: Date.now() - t0,
+            warnings: conn.warnings,
+            fallbackReason: conn.client.fallbackReason,
+          });
+        },
+      ),
+  );
+
+  // 3. ssh_disconnect
+  server.registerTool(
+    "ssh_disconnect",
+    {
+      title: "Disconnect Pooled SSH Connections",
+      description:
+        "Close and remove a specific target's pooled SSH connection, or omit target to close all pooled connections.",
+      inputSchema: {
+        target: z
+          .string()
+          .optional()
+          .describe("Optional target to disconnect. Omit to close all pooled connections."),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      runTool("ssh_disconnect", args.target, { all: !args.target }, async () => {
+        const closedCount = args.target
+          ? await pool.disconnectTarget(args.target)
+          : await pool.disconnectAll();
+        return okJson({
+          closedCount,
+          target: args.target ?? "ALL",
+        });
+      }),
+  );
+
+  // 4. ssh_read
+  server.registerTool(
+    "ssh_read",
+    {
+      title: "Read Remote Text File",
+      description:
+        "Read a remote text file with line numbers, EOL detection, and SHA-256 content hash (for optimistic locking in ssh_edit). Large files (>2 MiB) are sliced on the remote host without downloading the entire file. Binary files are rejected (use ssh_download instead).",
+      inputSchema: {
+        target: z.string().min(1).describe(TARGET_DESC),
+        path: z.string().min(1).describe(REMOTE_PATH_DESC),
+        start_line: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("1-based inclusive start line"),
+        end_line: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("1-based inclusive end line"),
+        max_lines: z
+          .number()
+          .int()
+          .min(1)
+          .max(2000)
+          .optional()
+          .describe("Maximum lines to return (default 800, max 2000)"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args, extra) =>
+      runTool(
+        "ssh_read",
+        args.target,
+        { path: args.path, start_line: args.start_line, end_line: args.end_line },
+        async () => {
+          const conn = await pool.acquire({ target: args.target });
+          const res = await readRemoteFile(
+            conn,
+            {
+              path: args.path,
+              startLine: args.start_line,
+              endLine: args.end_line,
+              maxLines: args.max_lines,
+            },
+            extra.signal,
+          );
+          const header = [
+            `File: ${res.path}`,
+            `Lines: ${res.startLine}-${res.endLine} of ${res.totalLines} | Size: ${res.sizeBytes} bytes | EOL: ${res.eol} | SHA256: ${res.sha256}${res.truncated ? " | TRUNCATED" : ""}`,
+            ...(res.note ? [`Note: ${res.note}`] : []),
+            "---",
+          ].join("\n");
+          return okText(`${header}\n${res.content}`);
+        },
+      ),
+  );
+
+  // 5. ssh_write
+  server.registerTool(
+    "ssh_write",
+    {
+      title: "Atomically Write Remote File",
+      description:
+        "Atomically write a remote file via a same-directory temp file and rename. Defaults to overwrite=false to protect production files; pass overwrite=true explicitly to replace an existing file.",
+      inputSchema: {
+        target: z.string().min(1).describe(TARGET_DESC),
+        path: z.string().min(1).describe(REMOTE_PATH_DESC),
+        content: z.string().describe("Full UTF-8 text content to write"),
+        overwrite: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Must be true to replace an existing file (default: false)"),
+        create_dirs: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Create missing parent directories (default: true)"),
+        mode: z
+          .string()
+          .optional()
+          .describe("Optional Unix octal permissions, e.g. '0644' or '0755'"),
+        eol: z
+          .enum(["preserve", "lf", "crlf"])
+          .optional()
+          .default("preserve")
+          .describe("Line ending normalization (default: preserve)"),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args, extra) =>
+      runTool(
+        "ssh_write",
+        args.target,
+        { path: args.path, overwrite: args.overwrite, bytes: Buffer.byteLength(args.content, "utf8") },
+        async () => {
+          const conn = await pool.acquire({ target: args.target });
+          const res = await writeRemoteFile(
+            pool,
+            conn,
+            {
+              path: args.path,
+              content: args.content,
+              overwrite: args.overwrite,
+              createDirs: args.create_dirs,
+              mode: parseOctalMode(args.mode),
+              eol: args.eol,
+            },
+            extra.signal,
+          );
+          return okJson(res);
+        },
+      ),
+  );
+
+  // 6. ssh_edit
+  server.registerTool(
+    "ssh_edit",
+    {
+      title: "Surgical Edit Remote File",
+      description:
+        "Apply one or more exact-match text replacements atomically on a remote file, preserving original permissions and CRLF/LF line endings. Supports expected_sha256 optimistic concurrency lock and dry_run diff preview.",
+      inputSchema: {
+        target: z.string().min(1).describe(TARGET_DESC),
+        path: z.string().min(1).describe(REMOTE_PATH_DESC),
+        edits: z
+          .array(
+            z.object({
+              old_text: z.string().min(1).describe("Exact text snippet to find"),
+              new_text: z.string().describe("Replacement text"),
+              replace_all: z
+                .boolean()
+                .optional()
+                .default(false)
+                .describe("Replace all occurrences (default: false, requires unique match)"),
+            }),
+          )
+          .min(1)
+          .describe("Ordered list of exact-match edits; all must succeed or nothing is written"),
+        expected_sha256: z
+          .string()
+          .optional()
+          .describe("Optional SHA-256 from ssh_read; aborts with CONFLICT if file changed on server"),
+        dry_run: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Preview unified diff without writing to disk (default: false)"),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args, extra) =>
+      runTool(
+        "ssh_edit",
+        args.target,
+        { path: args.path, editCount: args.edits.length, dry_run: args.dry_run },
+        async () => {
+          const conn = await pool.acquire({ target: args.target });
+          const res = await editRemoteFile(
+            pool,
+            conn,
+            {
+              path: args.path,
+              edits: args.edits,
+              expectedSha256: args.expected_sha256,
+              dryRun: args.dry_run,
+            },
+            extra.signal,
+          );
+          return okText(
+            [
+              `Path: ${res.path}`,
+              `DryRun: ${res.dryRun} | Changed: ${res.changed} | Replacements: ${res.replacements} | EOL: ${res.eol}`,
+              `Before SHA256: ${res.beforeSha256}`,
+              `After  SHA256: ${res.afterSha256}`,
+              "---",
+              res.diff,
+            ].join("\n"),
+          );
+        },
+      ),
+  );
+
+  // 7. ssh_ls
+  server.registerTool(
+    "ssh_ls",
+    {
+      title: "List Remote Directory",
+      description: "List files and directories at an explicit remote path with type, size, permissions, and modified time.",
+      inputSchema: {
+        target: z.string().min(1).describe(TARGET_DESC),
+        path: z.string().min(1).describe(REMOTE_PATH_DESC),
+        show_hidden: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Include dotfiles / hidden files (default: true)"),
+        max_entries: z
+          .number()
+          .int()
+          .min(1)
+          .max(5000)
+          .optional()
+          .default(500)
+          .describe("Maximum entries to return (default: 500)"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args, extra) =>
+      runTool("ssh_ls", args.target, { path: args.path }, async () => {
+        const conn = await pool.acquire({ target: args.target });
+        const remotePath = resolveExplicitRemotePath(
+          conn.environment.platform,
+          args.path,
+          conn.environment.home,
+          "remote path",
+        );
+        const res = await conn.adapter.listDirectory(
+          remotePath,
+          { showHidden: args.show_hidden, maxEntries: args.max_entries },
+          extra.signal,
+        );
+        return okJson({
+          path: remotePath,
+          count: res.entries.length,
+          truncated: res.truncated,
+          entries: res.entries,
+        });
+      }),
+  );
+
+  // 8. ssh_find
+  server.registerTool(
+    "ssh_find",
+    {
+      title: "Find Remote Files",
+      description:
+        "Find files/directories matching a glob pattern under a remote directory. Automatically excludes .git and node_modules; prefers ripgrep (rg) on Unix when installed.",
+      inputSchema: {
+        target: z.string().min(1).describe(TARGET_DESC),
+        path: z.string().min(1).describe(REMOTE_PATH_DESC),
+        pattern: z
+          .string()
+          .min(1)
+          .describe("Filename or relative path glob pattern (e.g. '*.conf', '**/*.ts')"),
+        max_results: z
+          .number()
+          .int()
+          .min(1)
+          .max(2000)
+          .optional()
+          .default(200)
+          .describe("Maximum results to return (default: 200)"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args, extra) =>
+      runTool(
+        "ssh_find",
+        args.target,
+        { path: args.path, pattern: args.pattern },
+        async () => {
+          const conn = await pool.acquire({ target: args.target });
+          const remotePath = resolveExplicitRemotePath(
+            conn.environment.platform,
+            args.path,
+            conn.environment.home,
+            "remote path",
+          );
+          const entries = await conn.adapter.findEntries(
+            remotePath,
+            args.pattern,
+            args.max_results,
+            extra.signal,
+          );
+          return okJson({
+            root: remotePath,
+            pattern: args.pattern,
+            count: entries.length,
+            truncated: entries.length >= args.max_results,
+            entries,
+          });
+        },
+      ),
+  );
+
+  // 9. ssh_grep
+  server.registerTool(
+    "ssh_grep",
+    {
+      title: "Search Remote File Contents",
+      description:
+        "Search text across remote files or a single file using regex or literal matching. Excludes .git and node_modules; uses ripgrep (rg) on Unix when installed.",
+      inputSchema: {
+        target: z.string().min(1).describe(TARGET_DESC),
+        path: z.string().min(1).describe(REMOTE_PATH_DESC),
+        pattern: z.string().min(1).describe("Regex or literal search pattern"),
+        glob: z
+          .string()
+          .optional()
+          .describe("Optional filename/path glob filter (e.g. '*.yaml', 'src/*.ts')"),
+        ignore_case: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Case-insensitive search (default: false)"),
+        literal: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Treat pattern as a fixed literal string instead of regex (default: false)"),
+        max_matches: z
+          .number()
+          .int()
+          .min(1)
+          .max(2000)
+          .optional()
+          .default(100)
+          .describe("Maximum matching lines to return (default: 100)"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args, extra) =>
+      runTool(
+        "ssh_grep",
+        args.target,
+        { path: args.path, pattern: args.pattern, glob: args.glob },
+        async () => {
+          const conn = await pool.acquire({ target: args.target });
+          const remotePath = resolveExplicitRemotePath(
+            conn.environment.platform,
+            args.path,
+            conn.environment.home,
+            "remote path",
+          );
+          const matches = await conn.adapter.grep(
+            remotePath,
+            args.pattern,
+            {
+              glob: args.glob,
+              ignoreCase: args.ignore_case,
+              literal: args.literal,
+              limit: args.max_matches,
+            },
+            extra.signal,
+          );
+          return okJson({
+            root: remotePath,
+            pattern: args.pattern,
+            count: matches.length,
+            truncated: matches.length >= args.max_matches,
+            matches,
+          });
+        },
+      ),
+  );
+
+  // 10. ssh_exec
+  server.registerTool(
+    "ssh_exec",
+    {
+      title: "Execute Remote Command",
+      description:
+        "Execute a command synchronously on a remote Unix (bash/zsh/sh) or Windows (pwsh/powershell) host. Requires an explicit cwd (absolute path or '~'); aborts cleanly if cwd does not exist. Kills the remote process tree on timeout or cancellation.",
+      inputSchema: {
+        target: z.string().min(1).describe(TARGET_DESC),
+        cwd: z.string().min(1).describe(REMOTE_CWD_DESC),
+        command: z.string().min(1).describe("Command to run in the remote shell"),
+        timeout_seconds: z
+          .number()
+          .min(1)
+          .max(600)
+          .optional()
+          .default(60)
+          .describe("Timeout in seconds (default: 60, max: 600)"),
+        max_output_bytes: z
+          .number()
+          .int()
+          .min(1024)
+          .max(4 * 1024 * 1024)
+          .optional()
+          .default(256 * 1024)
+          .describe("Max stdout/stderr bytes captured per stream (default: 262144)"),
+        shell: z
+          .enum(["bash", "zsh", "sh", "pwsh", "powershell"])
+          .optional()
+          .describe("Optional shell override for this single command"),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args, extra) =>
+      runTool(
+        "ssh_exec",
+        args.target,
+        { cwd: args.cwd, command: args.command, timeout_seconds: args.timeout_seconds },
+        async () => {
+          const conn = await pool.acquire({ target: args.target });
+          pool.assertWritable(conn, "ssh_exec");
+          const cwd = resolveExplicitRemotePath(
+            conn.environment.platform,
+            args.cwd,
+            conn.environment.home,
+            "cwd",
+          );
+          const result = await conn.adapter.exec(args.command, cwd, {
+            timeoutSeconds: args.timeout_seconds,
+            maxOutputBytes: args.max_output_bytes,
+            shellOverride: args.shell,
+            signal: extra.signal,
+          });
+          const parts = [
+            `Target: ${conn.parsed.raw} (${conn.environment.platform}/${args.shell ?? conn.environment.shell})`,
+            `Cwd: ${cwd}`,
+            `ExitCode: ${result.exitCode ?? "signal"}`,
+          ];
+          if (result.stdout) {
+            parts.push(
+              `--- STDOUT${result.stdoutTruncated ? " (TRUNCATED)" : ""} ---\n${result.stdout}`,
+            );
+          }
+          if (result.stderr) {
+            parts.push(
+              `--- STDERR${result.stderrTruncated ? " (TRUNCATED)" : ""} ---\n${result.stderr}`,
+            );
+          }
+          return okText(parts.join("\n"));
+        },
+      ),
+  );
+
+  // 11. ssh_upload
+  server.registerTool(
+    "ssh_upload",
+    {
+      title: "Upload Local File or Directory to Remote",
+      description:
+        "Stream a local file or directory directly to a remote host without passing file bytes through the LLM context. Uses SFTP over the pooled connection with automatic pipe fallback for hosts without sftp-server. Defaults to overwrite=false and verifies SHA-256 on single files.",
+      inputSchema: {
+        target: z.string().min(1).describe(TARGET_DESC),
+        local_path: z.string().min(1).describe("Local source file or directory path"),
+        remote_path: z.string().min(1).describe(REMOTE_PATH_DESC),
+        recursive: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Required when uploading a directory (default: false)"),
+        overwrite: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Must be true to overwrite existing remote file(s) (default: false)"),
+        exclude: z
+          .array(z.string())
+          .optional()
+          .describe("Optional directory names or glob patterns to exclude during recursive upload"),
+        verify_checksum: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Verify SHA-256 checksum on remote after single-file upload (default: true)"),
+        preserve_permissions: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Preserve local POSIX mode bits on remote Unix target (default: false)"),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args, extra) =>
+      runTool(
+        "ssh_upload",
+        args.target,
+        {
+          local_path: args.local_path,
+          remote_path: args.remote_path,
+          recursive: args.recursive,
+          overwrite: args.overwrite,
+        },
+        async () => {
+          const conn = await pool.acquire({ target: args.target });
+          const res = await uploadToRemote(
+            pool,
+            conn,
+            {
+              localPath: args.local_path,
+              remotePath: args.remote_path,
+              recursive: args.recursive,
+              overwrite: args.overwrite,
+              exclude: args.exclude,
+              verifyChecksum: args.verify_checksum,
+              preservePermissions: args.preserve_permissions,
+            },
+            extra.signal,
+          );
+          return okJson(res);
+        },
+      ),
+  );
+
+  // 12. ssh_download
+  server.registerTool(
+    "ssh_download",
+    {
+      title: "Download Remote File or Directory to Local",
+      description:
+        "Stream a remote file or directory directly to the local filesystem without passing file bytes through the LLM context. Uses SFTP with automatic pipe fallback, defends against path traversal/symlinks, defaults to overwrite=false, and verifies SHA-256 on single files. Permitted even on read-only targets.",
+      inputSchema: {
+        target: z.string().min(1).describe(TARGET_DESC),
+        remote_path: z.string().min(1).describe(REMOTE_PATH_DESC),
+        local_path: z.string().min(1).describe("Local destination file or directory path"),
+        recursive: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Required when downloading a directory (default: false)"),
+        overwrite: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Must be true to overwrite existing local file(s) (default: false)"),
+        exclude: z
+          .array(z.string())
+          .optional()
+          .describe("Optional directory names or glob patterns to exclude during recursive download"),
+        verify_checksum: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Verify SHA-256 checksum after single-file download (default: true)"),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args, extra) =>
+      runTool(
+        "ssh_download",
+        args.target,
+        {
+          remote_path: args.remote_path,
+          local_path: args.local_path,
+          recursive: args.recursive,
+          overwrite: args.overwrite,
+        },
+        async () => {
+          const conn = await pool.acquire({ target: args.target });
+          const res = await downloadFromRemote(
+            conn,
+            {
+              remotePath: args.remote_path,
+              localPath: args.local_path,
+              recursive: args.recursive,
+              overwrite: args.overwrite,
+              exclude: args.exclude,
+              verifyChecksum: args.verify_checksum,
+            },
+            extra.signal,
+          );
+          return okJson(res);
+        },
+      ),
+  );
+
+  // 13. ssh_bg_start
+  server.registerTool(
+    "ssh_bg_start",
+    {
+      title: "Start Detached Remote Background Job",
+      description:
+        "Start a non-interactive detached background command on a remote Unix or Windows server. Output is logged to a private remote temp file so the job and logs survive SSH disconnects. Requires explicit cwd.",
+      inputSchema: {
+        target: z.string().min(1).describe(TARGET_DESC),
+        cwd: z.string().min(1).describe(REMOTE_CWD_DESC),
+        command: z.string().min(1).describe("Command to run in the background"),
+        shell: z
+          .enum(["bash", "zsh", "sh", "pwsh", "powershell"])
+          .optional()
+          .describe("Optional shell override"),
+        label: z.string().optional().describe("Optional human-readable label for the job"),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      runTool(
+        "ssh_bg_start",
+        args.target,
+        { cwd: args.cwd, command: args.command, label: args.label },
+        async () => {
+          const job = await bgManager.start(pool, {
+            target: args.target,
+            cwd: args.cwd,
+            command: args.command,
+            shell: args.shell,
+            label: args.label,
+          });
+          return okJson(job);
+        },
+      ),
+  );
+
+  // 14. ssh_bg_status
+  server.registerTool(
+    "ssh_bg_status",
+    {
+      title: "Check Remote Background Job Status and Logs",
+      description:
+        "Check live running status, exit code, and tail/incremental logs of a background job by job_id. Omit job_id to list all tracked background jobs.",
+      inputSchema: {
+        job_id: z
+          .string()
+          .optional()
+          .describe("Job ID returned by ssh_bg_start. Omit to list all tracked jobs."),
+        target: z
+          .string()
+          .optional()
+          .describe("Optional target filter when listing jobs (ignored if job_id is given)"),
+        tail_lines: z
+          .number()
+          .int()
+          .min(1)
+          .max(2000)
+          .optional()
+          .default(200)
+          .describe("Lines to return from end of log when byte_offset is omitted (default: 200)"),
+        byte_offset: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe("Read incrementally starting from this byte offset (pass previous nextByteOffset)"),
+        max_bytes: z
+          .number()
+          .int()
+          .min(1024)
+          .max(256 * 1024)
+          .optional()
+          .default(64 * 1024)
+          .describe("Maximum log bytes to return (default: 65536)"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      runTool(
+        "ssh_bg_status",
+        args.target,
+        { job_id: args.job_id, byte_offset: args.byte_offset },
+        async () => {
+          if (!args.job_id) {
+            return okJson({
+              jobs: bgManager.listRecords(args.target),
+            });
+          }
+          const st = await bgManager.status(pool, args.job_id, {
+            tailLines: args.tail_lines,
+            byteOffset: args.byte_offset,
+            maxBytes: args.max_bytes,
+          });
+          return okJson(st);
+        },
+      ),
+  );
+
+  // 15. ssh_bg_kill
+  server.registerTool(
+    "ssh_bg_kill",
+    {
+      title: "Signal or Terminate Remote Background Job",
+      description:
+        "Deliver a signal to a remote background job's real process group (Unix) or validated process tree (Windows taskkill /T /F), and optionally clean up its remote temp log directory.",
+      inputSchema: {
+        job_id: z.string().min(1).describe("Job ID returned by ssh_bg_start"),
+        signal: z
+          .enum(["TERM", "KILL", "INT", "HUP", "USR1", "USR2"])
+          .optional()
+          .default("TERM")
+          .describe("Signal to send (default: TERM; Windows supports TERM/KILL)"),
+        cleanup: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Remove remote temp control/log directory after signaling (default: true)"),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      runTool(
+        "ssh_bg_kill",
+        undefined,
+        { job_id: args.job_id, signal: args.signal, cleanup: args.cleanup },
+        async () => {
+          const res = await bgManager.kill(pool, args.job_id, {
+            signal: args.signal,
+            cleanup: args.cleanup,
+          });
+          return okJson(res);
+        },
+      ),
+  );
+
+  const dispose = async () => {
+    await pool.dispose();
+    await server.close().catch(() => {});
+  };
+
+  return { server, pool, bgManager, audit, dispose };
+}

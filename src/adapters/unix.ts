@@ -1,0 +1,702 @@
+import { randomBytes } from "node:crypto";
+import { posix } from "node:path";
+import { shellQuote } from "../config/target.js";
+import type { SshExecutor, SshRunOptions, SshRunResult } from "../transport/types.js";
+import type {
+  RemoteAdapter,
+  RemoteDirEntry,
+  RemoteEnvironment,
+  RemoteExecOptions,
+  RemoteExecResult,
+  RemoteFindEntry,
+  RemoteGrepMatch,
+  RemoteGrepOptions,
+  RemoteReadLinesResult,
+  RemoteStatResult,
+  RemoteWriteOptions,
+} from "./types.js";
+
+const ENV_START = "\u001eSSH_MCP_UNIX_ENV\u001f";
+const LINES_START = "\u001eSSH_MCP_LINES\u001f";
+const FRAME_END = "\u001e";
+
+export type UnixUserShell = "bash" | "zsh" | "sh";
+
+function validateUnixPath(label: string, value: string): string {
+  if (!value || !value.startsWith("/") || /[\0\r\n\u001e\u001f]/.test(value)) {
+    throw new Error(`SSH returned an invalid remote ${label}: ${JSON.stringify(value)}`);
+  }
+  return posix.normalize(value);
+}
+
+function parseFrame(text: string, prefix: string): string | undefined {
+  const start = text.lastIndexOf(prefix);
+  const end = start === -1 ? -1 : text.indexOf(FRAME_END, start + prefix.length);
+  return start === -1 || end === -1 ? undefined : text.slice(start + prefix.length, end);
+}
+
+function splitNul(buffer: Buffer): string[] {
+  const values = buffer.toString("utf8").split("\0");
+  if (values.at(-1) === "") values.pop();
+  return values;
+}
+
+function buildUnixExecCleanupCommand(token: string): string {
+  const dir = `ssh-mcp-exec-${token}`;
+  const script = `
+control_dir="\${TMPDIR:-/tmp}/${dir}"
+state="$control_dir/state"
+cleanup() { rm -f "$state" "$state.tmp"; rmdir "$control_dir" 2>/dev/null || :; }
+attempt=0
+while [ ! -r "$state" ] && [ "$attempt" -lt 20 ]; do
+  attempt=$((attempt + 1))
+  sleep 0.05
+done
+[ -r "$state" ] || exit 0
+IFS=' ' read -r mode target root < "$state" || exit 0
+case "$target:$root" in *[!0-9:]*|:*|*:) exit 0 ;; esac
+descendants_of() {
+  ps -e -o pid= -o ppid= 2>/dev/null | awk -v root="$1" '
+    { parent[$1] = $2 }
+    END {
+      for (pid in parent) {
+        c = pid; hops = 0
+        while ((c in parent) && c != root && c != 1 && hops < 1000) { c = parent[c]; hops++ }
+        if (c == root && pid != root) print pid
+      }
+    }'
+}
+send_sig() {
+  sig="$1"
+  ok=1
+  if [ "$mode" = group ]; then
+    kill -s "$sig" -- "-$target" 2>/dev/null && ok=0 || :
+  fi
+  if [ "$ok" -ne 0 ]; then
+    descs=$(descendants_of "$root")
+    [ -n "$descs" ] && kill -s "$sig" $descs 2>/dev/null || :
+    kill -s "$sig" "$root" 2>/dev/null || :
+  fi
+}
+send_sig TERM
+sleep 0.3
+if kill -0 "$root" 2>/dev/null; then
+  send_sig KILL
+fi
+cleanup
+exit 0
+`;
+  return `sh -c ${shellQuote(script)}`;
+}
+
+export class UnixAdapter implements RemoteAdapter {
+  readonly platform = "unix" as const;
+  readonly shell: UnixUserShell;
+
+  constructor(
+    private readonly executor: SshExecutor,
+    shell: UnixUserShell = "bash",
+  ) {
+    this.shell = shell;
+  }
+
+  private runControl(script: string, options: SshRunOptions = {}): Promise<SshRunResult> {
+    return this.executor.runChecked(`exec sh -c ${shellQuote(script)}`, options);
+  }
+
+  async inspectEnvironment(): Promise<RemoteEnvironment> {
+    const required = this.shell;
+    const result = await this.executor.runChecked(
+      `command -v ${required} >/dev/null 2>&1 || { printf 'Remote ${required} is required\\n' >&2; exit 127; }; `
+        + `printf '\\036SSH_MCP_UNIX_ENV\\037%s\\036' "\${HOME:-$(pwd -P)}"`,
+      { timeoutSeconds: 15 },
+    );
+    const payload = parseFrame(result.stdout.toString("utf8"), ENV_START);
+    if (!payload) {
+      throw new Error("Could not determine remote Unix HOME directory");
+    }
+    return {
+      platform: this.platform,
+      shell: this.shell,
+      home: validateUnixPath("HOME", payload),
+    };
+  }
+
+  async stat(remotePath: string, signal?: AbortSignal): Promise<RemoteStatResult> {
+    const p = shellQuote(remotePath);
+    const result = await this.runControl(`
+p=${p}
+if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+  printf 'missing\\t0\\t\\t\\n'
+  exit 0
+fi
+if [ -L "$p" ]; then
+  if [ -d "$p" ]; then kind=directory
+  elif [ -f "$p" ]; then kind=file
+  else kind=symlink
+  fi
+elif [ -d "$p" ]; then kind=directory
+elif [ -f "$p" ]; then kind=file
+else kind=other
+fi
+size=0; mode=''; mtime=''
+if info=$(stat -L -c '%s %a %Y' "$p" 2>/dev/null); then
+  set -- $info; size="$1"; mode="$2"; mtime="$3"
+elif info=$(stat -L -f '%z %Lp %m' "$p" 2>/dev/null); then
+  set -- $info; size="$1"; mode="$2"; mtime="$3"
+elif [ "$kind" = file ]; then
+  size=$(wc -c < "$p" 2>/dev/null | tr -d '[:space:]')
+fi
+printf '%s\\t%s\\t%s\\t%s\\n' "$kind" "\${size:-0}" "$mode" "$mtime"
+`, { signal, timeoutSeconds: 15 });
+
+    const line = result.stdout.toString("utf8").trim();
+    const [kind, sizeStr, modeStr, mtimeStr] = line.split("\t");
+    if (!kind || kind === "missing") {
+      return { exists: false, type: "missing", size: 0 };
+    }
+    const type =
+      kind === "file" || kind === "directory" || kind === "symlink" ? kind : "other";
+    const size = Number(sizeStr) || 0;
+    const mode = modeStr && /^[0-7]{3,4}$/.test(modeStr) ? parseInt(modeStr, 8) : undefined;
+    const mtimeSec = mtimeStr ? Number(mtimeStr) : NaN;
+    return {
+      exists: true,
+      type,
+      size,
+      mode,
+      mtimeMs: Number.isFinite(mtimeSec) ? mtimeSec * 1_000 : undefined,
+    };
+  }
+
+  async sha256(remotePath: string, signal?: AbortSignal): Promise<string> {
+    const p = shellQuote(remotePath);
+    const result = await this.runControl(`
+p=${p}
+[ -f "$p" ] || { printf 'File not found: %s\\n' "$p" >&2; exit 1; }
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum -- "$p" | awk '{print $1}'
+elif command -v shasum >/dev/null 2>&1; then
+  shasum -a 256 -- "$p" | awk '{print $1}'
+elif command -v openssl >/dev/null 2>&1; then
+  openssl dgst -sha256 "$p" | awk '{print $NF}'
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import hashlib,sys; h=hashlib.sha256(); f=open(sys.argv[1],"rb");
+for c in iter(lambda: f.read(65536), b""): h.update(c)
+print(h.hexdigest())' "$p"
+else
+  printf 'No SHA-256 tool available on remote host\\n' >&2
+  exit 127
+fi
+`, { signal, timeoutSeconds: 60 });
+    const hex = result.stdout.toString("utf8").trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(hex)) {
+      throw new Error(`Invalid SHA-256 output from remote host: ${JSON.stringify(hex)}`);
+    }
+    return hex;
+  }
+
+  async readFileRaw(remotePath: string, signal?: AbortSignal): Promise<Buffer> {
+    const p = shellQuote(remotePath);
+    const res = await this.runControl(`
+p=${p}
+[ -e "$p" ] || { printf 'File not found: %s\\n' "$p" >&2; exit 1; }
+[ ! -d "$p" ] || { printf 'Path is a directory: %s\\n' "$p" >&2; exit 1; }
+cat -- "$p"
+`, { signal, timeoutSeconds: 120 });
+    return res.stdout;
+  }
+
+  async readFileLines(
+    remotePath: string,
+    startLine: number,
+    endLine: number,
+    signal?: AbortSignal,
+  ): Promise<RemoteReadLinesResult> {
+    const p = shellQuote(remotePath);
+    const s = Math.max(1, Math.floor(startLine));
+    const e = Math.max(s, Math.floor(endLine));
+    const res = await this.runControl(`
+p=${p}
+[ -e "$p" ] || { printf 'File not found: %s\\n' "$p" >&2; exit 1; }
+[ ! -d "$p" ] || { printf 'Path is a directory: %s\\n' "$p" >&2; exit 1; }
+awk -v s=${s} -v e=${e} '
+  NR >= s && NR <= e { print }
+  END { printf "\\036SSH_MCP_LINES\\037%d\\036", NR }
+' "$p"
+`, { signal, timeoutSeconds: 60 });
+
+    const full = res.stdout.toString("utf8");
+    const markerIdx = full.lastIndexOf(LINES_START);
+    if (markerIdx === -1) {
+      throw new Error("Could not parse line-range output from remote Unix host");
+    }
+    const payload = parseFrame(full.slice(markerIdx), LINES_START);
+    const totalLines = Number(payload);
+    if (!Number.isInteger(totalLines) || totalLines < 0) {
+      throw new Error("Invalid total line count returned by remote Unix host");
+    }
+    const text = full.slice(0, markerIdx);
+    const effectiveEnd = totalLines === 0 ? 0 : Math.min(e, totalLines);
+    const effectiveStart = totalLines === 0 ? 0 : Math.min(s, totalLines);
+    return {
+      text,
+      totalLines,
+      startLine: effectiveStart,
+      endLine: effectiveEnd,
+    };
+  }
+
+  async writeFileAtomic(
+    remotePath: string,
+    content: Buffer,
+    options: RemoteWriteOptions = {},
+    signal?: AbortSignal,
+  ): Promise<{ created: boolean }> {
+    const p = shellQuote(remotePath);
+    const token = randomBytes(8).toString("hex");
+    const overwrite = options.overwrite === true ? "1" : "0";
+    const createDirs = options.createDirs !== false ? "1" : "0";
+    const explicitMode = options.mode !== undefined
+      ? (options.mode & 0o7777).toString(8)
+      : "";
+
+    const res = await this.executor.run(`exec sh -c ${shellQuote(`
+dst=${p}
+overwrite=${overwrite}
+create_dirs=${createDirs}
+explicit_mode=${shellQuote(explicitMode)}
+if [ -d "$dst" ]; then
+  printf 'Target path is a directory: %s\\n' "$dst" >&2
+  exit 72
+fi
+existed=0
+if [ -e "$dst" ] || [ -L "$dst" ]; then
+  existed=1
+  if [ "$overwrite" != "1" ]; then
+    printf 'File already exists: %s (pass overwrite=true to replace)\\n' "$dst" >&2
+    exit 73
+  fi
+fi
+parent=$(dirname -- "$dst")
+if [ ! -d "$parent" ]; then
+  if [ "$create_dirs" = "1" ]; then
+    mkdir -p -- "$parent" || exit 1
+  else
+    printf 'Parent directory does not exist: %s\\n' "$parent" >&2
+    exit 1
+  fi
+fi
+orig_mode=""
+if [ "$existed" = "1" ] && [ -z "$explicit_mode" ]; then
+  orig_mode=$(stat -L -c '%a' "$dst" 2>/dev/null || stat -L -f '%Lp' "$dst" 2>/dev/null || true)
+fi
+base=$(basename -- "$dst")
+tmp="$parent/.$base.ssh-mcp-tmp.${token}"
+cleanup() { rm -f -- "$tmp"; }
+trap 'cleanup' EXIT HUP INT TERM
+cat > "$tmp" || exit 1
+if [ -n "$explicit_mode" ]; then
+  chmod "$explicit_mode" "$tmp" || exit 1
+elif [ -n "$orig_mode" ]; then
+  chmod "$orig_mode" "$tmp" 2>/dev/null || true
+fi
+mv -f -- "$tmp" "$dst" || exit 1
+trap - EXIT HUP INT TERM
+if [ "$existed" = "1" ]; then printf 'REPLACED'; else printf 'CREATED'; fi
+`)}`, { input: content, signal, timeoutSeconds: 120 });
+
+    if (res.exitCode !== 0) {
+      const detail = res.stderr.toString("utf8").trim();
+      throw new Error(detail || `Atomic write failed with exit code ${res.exitCode ?? "signal"}`);
+    }
+    return { created: res.stdout.toString("utf8").trim() === "CREATED" };
+  }
+
+  async mkdir(remotePath: string, signal?: AbortSignal): Promise<void> {
+    await this.runControl(`mkdir -p -- ${shellQuote(remotePath)}`, {
+      signal,
+      timeoutSeconds: 15,
+    });
+  }
+
+  async listDirectory(
+    remotePath: string,
+    options: { showHidden?: boolean; maxEntries?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<{ entries: RemoteDirEntry[]; truncated: boolean }> {
+    const showHidden = options.showHidden !== false ? "1" : "0";
+    const maxEntries = Math.max(1, Math.min(5_000, options.maxEntries ?? 500));
+    const res = await this.runControl(`
+root=${shellQuote(remotePath)}
+show_hidden=${showHidden}
+limit=${maxEntries}
+[ -e "$root" ] || { printf 'Path not found: %s\\n' "$root" >&2; exit 1; }
+[ -d "$root" ] || { printf 'Not a directory: %s\\n' "$root" >&2; exit 1; }
+cd -- "$root" || exit 1
+count=0
+truncated=0
+for entry in .* *; do
+  [ -e "$entry" ] || [ -L "$entry" ] || continue
+  case "$entry" in .|..) continue ;; esac
+  if [ "$show_hidden" != "1" ]; then
+    case "$entry" in .*) continue ;; esac
+  fi
+  if [ "$count" -ge "$limit" ]; then
+    truncated=1
+    break
+  fi
+  if [ -L "$entry" ]; then kind=symlink
+  elif [ -d "$entry" ]; then kind=directory
+  elif [ -f "$entry" ]; then kind=file
+  else kind=other
+  fi
+  size=0; mode=''; mtime=''
+  if info=$(stat -c '%s %a %Y' "$entry" 2>/dev/null); then
+    set -- $info; size="$1"; mode="$2"; mtime="$3"
+  elif info=$(stat -f '%z %Lp %m' "$entry" 2>/dev/null); then
+    set -- $info; size="$1"; mode="$2"; mtime="$3"
+  fi
+  printf '%s\\0%s\\0%s\\0%s\\0%s\\0' "$kind" "$entry" "\${size:-0}" "$mode" "$mtime"
+  count=$((count + 1))
+done
+printf '__TRUNC__\\0%s\\0' "$truncated"
+`, { signal, timeoutSeconds: 30 });
+
+    const fields = splitNul(res.stdout);
+    const entries: RemoteDirEntry[] = [];
+    let truncated = false;
+    for (let i = 0; i < fields.length; ) {
+      if (fields[i] === "__TRUNC__") {
+        truncated = fields[i + 1] === "1";
+        break;
+      }
+      if (i + 4 >= fields.length) break;
+      const kind = fields[i]!;
+      const name = fields[i + 1]!;
+      const size = Number(fields[i + 2]) || 0;
+      const mode = fields[i + 3] || undefined;
+      const mtimeSec = fields[i + 4] ? Number(fields[i + 4]) : NaN;
+      entries.push({
+        name,
+        type:
+          kind === "file" || kind === "directory" || kind === "symlink" ? kind : "other",
+        size,
+        mode,
+        mtime: Number.isFinite(mtimeSec) ? new Date(mtimeSec * 1_000).toISOString() : undefined,
+      });
+      i += 5;
+    }
+    entries.sort((a, b) => {
+      if (a.type === "directory" && b.type !== "directory") return -1;
+      if (a.type !== "directory" && b.type === "directory") return 1;
+      return a.name.localeCompare(b.name);
+    });
+    return { entries, truncated };
+  }
+
+  async findEntries(
+    remotePath: string,
+    pattern: string,
+    limit: number,
+    signal?: AbortSignal,
+  ): Promise<RemoteFindEntry[]> {
+    const safeLimit = Math.max(1, Math.min(2_000, limit));
+    const res = await this.runControl(`
+root=${shellQuote(remotePath)}
+pattern=${shellQuote(pattern)}
+limit=${safeLimit}
+[ -d "$root" ] || { printf 'Directory not found: %s\\n' "$root" >&2; exit 1; }
+cd -- "$root" || exit 1
+count=0
+emit() {
+  rel="$1"
+  kind=F
+  [ -d "$rel" ] && kind=D
+  printf '%s\\0%s\\0' "$kind" "$rel"
+  count=$((count + 1))
+  [ "$count" -ge "$limit" ]
+}
+if command -v rg >/dev/null 2>&1; then
+  rg --files --hidden -0 -g '!**/.git/**' -g '!**/node_modules/**' -g "$pattern" . | tr '\\0' '\\n' | {
+    while IFS= read -r rel; do
+      rel="\${rel#./}"
+      emit "$rel" && break
+    done
+    exit 0
+  }
+else
+  find . -mindepth 1 -print0 | tr '\\0' '\\n' | {
+    while IFS= read -r candidate; do
+      rel="\${candidate#./}"
+      case "$rel" in .git|.git/*|node_modules|node_modules/*|*/.git/*|*/node_modules/*) continue ;; esac
+      if [ "$pattern" != "\${pattern%/*}" ]; then target="$rel"; else target="\${rel##*/}"; fi
+      case "$target" in $pattern) emit "$rel" && break ;; esac
+    done
+    exit 0
+  }
+fi
+exit 0
+`, { signal, timeoutSeconds: 45 });
+
+    const fields = splitNul(res.stdout);
+    const entries: RemoteFindEntry[] = [];
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      entries.push({
+        path: fields[i + 1]!.replace(/\\/g, "/").replace(/^\.\//, ""),
+        isDirectory: fields[i] === "D",
+      });
+    }
+    return entries;
+  }
+
+  async grep(
+    remotePath: string,
+    pattern: string,
+    options: RemoteGrepOptions,
+    signal?: AbortSignal,
+  ): Promise<RemoteGrepMatch[]> {
+    const safeLimit = Math.max(1, Math.min(2_000, options.limit));
+    const rgArgs = [
+      "--json",
+      "--line-number",
+      "--color=never",
+      "--hidden",
+      "--glob",
+      "!**/.git/**",
+      "--glob",
+      "!**/node_modules/**",
+      ...(options.ignoreCase ? ["--ignore-case"] : []),
+      ...(options.literal ? ["--fixed-strings"] : []),
+      ...(options.glob ? ["--glob", options.glob] : []),
+      "--",
+      pattern,
+    ];
+    const quotedRg = rgArgs.map(shellQuote).join(" ");
+    const fallbackFlags = [
+      ...(options.ignoreCase ? ["-i"] : []),
+      ...(options.literal ? ["-F"] : []),
+    ].join(" ");
+    const glob = options.glob ?? "";
+
+    const res = await this.runControl(`
+root=${shellQuote(remotePath)}
+if [ -d "$root" ]; then
+  cd -- "$root" || exit 1
+  target=.
+elif [ -f "$root" ]; then
+  cd -- "$(dirname -- "$root")" || exit 1
+  target="./$(basename -- "$root")"
+else
+  printf 'Path not found: %s\\n' "$root" >&2
+  exit 1
+fi
+file_candidates() {
+  if [ "$target" = "." ]; then
+    find . -type d \\( -name .git -o -name node_modules \\) -prune -o -type f -print0
+  else
+    printf '%s\\0' "$target"
+  fi
+}
+if command -v rg >/dev/null 2>&1; then
+  printf 'R\\0'
+  status=0
+  rg ${quotedRg} "$target" || status=$?
+  [ "$status" -eq 0 ] || [ "$status" -eq 1 ] || exit "$status"
+else
+  printf 'G\\0'
+  pattern=${shellQuote(pattern)}
+  glob=${shellQuote(glob)}
+  limit=${safeLimit}
+  count=0
+  validation=0
+  printf '' | grep ${fallbackFlags} -- "$pattern" >/dev/null 2>&1 || validation=$?
+  [ "$validation" -eq 0 ] || [ "$validation" -eq 1 ] || { printf 'Invalid grep pattern\\n' >&2; exit 2; }
+  tmp="\${TMPDIR:-/tmp}/ssh-mcp-grep.$$"
+  trap 'rm -f "$tmp"' EXIT HUP INT TERM
+  file_candidates | tr '\\0' '\\n' | { while IFS= read -r file; do
+    rel="\${file#./}"
+    if [ -n "$glob" ]; then
+      case "$rel" in $glob) ;; *) continue ;; esac
+    fi
+    grep -I -n ${fallbackFlags} -- "$pattern" "$file" > "$tmp" 2>/dev/null
+    if [ -s "$tmp" ]; then
+      awk -v r="$rel" '{ print r ":" $0 }' "$tmp"
+    fi
+  done; } | { while IFS=: read -r rel line text; do
+    printf '%s\\0%s\\0%s\\0' "$rel" "$line" "$text"
+    count=$((count + 1))
+    [ "$count" -ge "$limit" ] && break
+  done; exit 0; }
+fi
+exit 0
+`, { signal, timeoutSeconds: 60 });
+
+    const output = res.stdout;
+    const isFile = output.length > 0 && remotePath.endsWith("");
+    void isFile;
+    const resolveFull = (rel: string) => {
+      const cleanRel = rel.replace(/\\/g, "/").replace(/^\.\//, "");
+      if (posix.basename(remotePath) === cleanRel && !remotePath.endsWith("/")) {
+        return remotePath;
+      }
+      return posix.resolve(remotePath, cleanRel);
+    };
+
+    if (output.subarray(0, 2).equals(Buffer.from("R\0"))) {
+      const matches: RemoteGrepMatch[] = [];
+      for (const line of output.subarray(2).toString("utf8").split("\n")) {
+        if (!line.trim()) continue;
+        let event: {
+          type?: unknown;
+          data?: {
+            path?: { text?: unknown };
+            line_number?: unknown;
+            lines?: { text?: unknown };
+          };
+        };
+        try {
+          event = JSON.parse(line) as typeof event;
+        } catch {
+          continue;
+        }
+        if (event.type !== "match") continue;
+        const rawPath = event.data?.path?.text;
+        const lineNumber = event.data?.line_number;
+        const lineText = event.data?.lines?.text;
+        if (
+          typeof rawPath !== "string"
+          || typeof lineNumber !== "number"
+          || typeof lineText !== "string"
+        ) {
+          continue;
+        }
+        const rel = rawPath.replace(/\\/g, "/").replace(/^\.\//, "");
+        matches.push({
+          path: rel,
+          fullPath: resolveFull(rel),
+          lineNumber,
+          line: lineText.replace(/\r?\n$/, ""),
+        });
+        if (matches.length >= safeLimit) break;
+      }
+      return matches;
+    }
+
+    const fields = splitNul(output.subarray(2));
+    const matches: RemoteGrepMatch[] = [];
+    for (let i = 0; i + 2 < fields.length; i += 3) {
+      const rel = fields[i]!.replace(/\\/g, "/");
+      const lineNumber = Number(fields[i + 1]);
+      if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
+      matches.push({
+        path: rel,
+        fullPath: resolveFull(rel),
+        lineNumber,
+        line: fields[i + 2]!,
+      });
+    }
+    return matches;
+  }
+
+  async exec(
+    command: string,
+    cwd: string,
+    options: RemoteExecOptions = {},
+  ): Promise<RemoteExecResult> {
+    const selectedShell: UnixUserShell =
+      options.shellOverride === "bash"
+      || options.shellOverride === "zsh"
+      || options.shellOverride === "sh"
+        ? options.shellOverride
+        : this.shell;
+
+    const timeoutSeconds = options.timeoutSeconds ?? 60;
+    const maxOutputBytes = options.maxOutputBytes ?? 256 * 1024;
+
+    const innerCommand =
+      `cd -- ${shellQuote(cwd)} || { printf 'Remote cwd does not exist or is inaccessible: %s\\n' ${shellQuote(cwd)} >&2; exit 66; }; `
+      + `exec ${selectedShell} -c ${shellQuote(command)}`;
+
+    const controlled = options.signal !== undefined || timeoutSeconds !== undefined;
+    if (!controlled) {
+      const result = await this.executor.run(innerCommand, { maxOutputBytes });
+      return {
+        stdout: result.stdout.toString("utf8"),
+        stderr: result.stderr.toString("utf8"),
+        exitCode: result.exitCode,
+        stdoutTruncated: Boolean(result.stdoutTruncated),
+        stderrTruncated: Boolean(result.stderrTruncated),
+      };
+    }
+
+    const token = randomBytes(12).toString("hex");
+    const controlDir = `ssh-mcp-exec-${token}`;
+    const supervisor = [
+      `control_dir="\${TMPDIR:-/tmp}/${controlDir}"`,
+      'state="$control_dir/state"',
+      'cleanup() { rm -f "$state" "$state.tmp"; rmdir "$control_dir" 2>/dev/null || :; }',
+      "umask 077",
+      'mkdir -m 700 "$control_dir" 2>/dev/null || true',
+      "trap 'cleanup' EXIT",
+      'pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d \'[:space:]\')',
+      'case "$pgid" in ""|*[!0-9]*) mode=tree; target=$$ ;; *) mode=group; target=$pgid ;; esac',
+      'printf \'%s %s %s\\n\' "$mode" "$target" "$$" > "$state.tmp" 2>/dev/null && mv -f "$state.tmp" "$state" 2>/dev/null || true',
+      'sh -c "$1"',
+      "status=$?",
+      'exit "$status"',
+    ].join("\n");
+    const wrappedCommand = `sh -c ${shellQuote(supervisor)} sh ${shellQuote(innerCommand)}`;
+
+    const transportController = new AbortController();
+    let stopReason: "aborted" | "timeout" | undefined;
+    let stopPromise: Promise<void> | undefined;
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+
+    const triggerStop = (reason: "aborted" | "timeout") => {
+      if (stopReason) return;
+      stopReason = reason;
+      stopPromise = this.executor
+        .run(buildUnixExecCleanupCommand(token), { timeoutSeconds: 4, captureOutput: false })
+        .then(() => undefined)
+        .catch(() => undefined)
+        .finally(() => transportController.abort());
+    };
+
+    const onAbort = () => triggerStop("aborted");
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal?.aborted) onAbort();
+
+    timeoutHandle = setTimeout(() => triggerStop("timeout"), timeoutSeconds * 1_000);
+    timeoutHandle.unref?.();
+
+    let result: SshRunResult | undefined;
+    let runError: unknown;
+    try {
+      result = await this.executor.run(wrappedCommand, {
+        signal: transportController.signal,
+        maxOutputBytes,
+      });
+    } catch (error) {
+      runError = error;
+    } finally {
+      clearTimeout(timeoutHandle);
+      options.signal?.removeEventListener("abort", onAbort);
+      if (stopPromise) await stopPromise;
+    }
+
+    if (stopReason === "aborted") throw new Error("aborted");
+    if (stopReason === "timeout") {
+      throw new Error(`Command timed out after ${timeoutSeconds}s (remote process group terminated)`);
+    }
+    if (runError) throw runError;
+    if (!result) throw new Error("SSH command ended without a result");
+    return {
+      stdout: result.stdout.toString("utf8"),
+      stderr: result.stderr.toString("utf8"),
+      exitCode: result.exitCode,
+      stdoutTruncated: Boolean(result.stdoutTruncated),
+      stderrTruncated: Boolean(result.stderrTruncated),
+    };
+  }
+}

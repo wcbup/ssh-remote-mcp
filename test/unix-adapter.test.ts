@@ -1,0 +1,189 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { selectRemoteAdapter } from "../src/adapters/detect.js";
+import { UnixAdapter } from "../src/adapters/unix.js";
+import type { SshExecutor, SshRunOptions, SshRunResult } from "../src/transport/types.js";
+
+const GIT_SH = "C:\\Program Files\\Git\\bin\\sh.exe";
+const HAS_POSIX_SH = process.platform !== "win32" || existsSync(GIT_SH);
+
+function toPosixPath(winOrPosix: string): string {
+  if (process.platform !== "win32") return winOrPosix;
+  const m = /^([A-Za-z]):[\\/](.*)$/.exec(winOrPosix);
+  if (!m) return winOrPosix.replace(/\\/g, "/");
+  return `/${m[1]!.toLowerCase()}/${m[2]!.replace(/\\/g, "/")}`;
+}
+
+/** Local POSIX sh executor backed by real sh/bash (Git Bash on Windows, /bin/sh on Unix). */
+function createLocalPosixExecutor(): SshExecutor {
+  const shBin = process.platform === "win32" ? GIT_SH : "/bin/sh";
+  const run = (command: string, options: SshRunOptions = {}): Promise<SshRunResult> => {
+    return new Promise((resolvePromise, reject) => {
+      const child = spawn(shBin, ["-c", command], {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      const stdout: Buffer[] = [];
+      const stderr: Buffer[] = [];
+      let settled = false;
+
+      const onAbort = () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+      };
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      if (options.timeoutSeconds) {
+        timer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+          if (!settled) {
+            settled = true;
+            reject(new Error(`timeout:${options.timeoutSeconds}`));
+          }
+        }, options.timeoutSeconds * 1_000);
+        timer.unref?.();
+      }
+
+      child.stdout.on("data", (d: Buffer) => stdout.push(d));
+      child.stderr.on("data", (d: Buffer) => stderr.push(d));
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      });
+      child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onAbort);
+        if (options.signal?.aborted) {
+          reject(new Error("aborted"));
+          return;
+        }
+        resolvePromise({
+          stdout: Buffer.concat(stdout),
+          stderr: Buffer.concat(stderr),
+          exitCode: code,
+        });
+      });
+
+      child.stdin.on("error", () => {});
+      if (options.input !== undefined) {
+        child.stdin.end(options.input);
+      } else {
+        child.stdin.end();
+      }
+    });
+  };
+
+  return {
+    run,
+    async runChecked(command, options) {
+      const res = await run(command, options);
+      if (res.exitCode !== 0) {
+        throw new Error(
+          `SSH command failed (${res.exitCode ?? "signal"}): ${res.stderr.toString("utf8").trim()}`,
+        );
+      }
+      return res;
+    },
+  };
+}
+
+describe.skipIf(!HAS_POSIX_SH)("UnixAdapter (real POSIX sh / bash)", () => {
+  let tmpWinDir: string;
+  let tmpPosixDir: string;
+  let executor: SshExecutor;
+  let adapter: UnixAdapter;
+
+  beforeAll(async () => {
+    tmpWinDir = mkdtempSync(join(tmpdir(), "ssh-mcp-unix-test-"));
+    tmpPosixDir = toPosixPath(tmpWinDir);
+    executor = createLocalPosixExecutor();
+    const selected = await selectRemoteAdapter(executor, { preference: "auto" });
+    expect(selected.environment.platform).toBe("unix");
+    expect(["bash", "zsh", "sh"]).toContain(selected.environment.shell);
+    adapter = selected.adapter as UnixAdapter;
+  });
+
+  afterAll(() => {
+    if (tmpWinDir) rmSync(tmpWinDir, { recursive: true, force: true });
+  });
+
+  it("handles atomic write (overwrite=false default), stat, sha256, raw read, and remote line-range slicing", async () => {
+    const fileWin = join(tmpWinDir, "sub", "config.ini");
+    const filePosix = `${tmpPosixDir}/sub/config.ini`;
+    const body = Array.from({ length: 50 }, (_, i) => `line_${i + 1}=val_${i + 1}`).join("\n") + "\n";
+    const buf = Buffer.from(body, "utf8");
+    const expectedHash = createHash("sha256").update(buf).digest("hex");
+
+    const w1 = await adapter.writeFileAtomic(filePosix, buf, { overwrite: false, createDirs: true });
+    expect(w1.created).toBe(true);
+
+    // overwrite=false MUST reject!
+    await expect(
+      adapter.writeFileAtomic(filePosix, Buffer.from("nope"), { overwrite: false }),
+    ).rejects.toThrow(/already exists/i);
+
+    const st = await adapter.stat(filePosix);
+    expect(st.exists).toBe(true);
+    expect(st.type).toBe("file");
+    expect(st.size).toBe(buf.length);
+
+    expect(await adapter.sha256(filePosix)).toBe(expectedHash);
+    expect((await adapter.readFileRaw(filePosix)).equals(buf)).toBe(true);
+
+    const ranged = await adapter.readFileLines(filePosix, 10, 12);
+    expect(ranged.totalLines).toBe(50);
+    expect(ranged.startLine).toBe(10);
+    expect(ranged.endLine).toBe(12);
+    expect(ranged.text.trim().split(/\r?\n/)).toEqual([
+      "line_10=val_10",
+      "line_11=val_11",
+      "line_12=val_12",
+    ]);
+
+    // overwrite=true replaces atomically
+    const w2 = await adapter.writeFileAtomic(filePosix, Buffer.from("replaced\n"), {
+      overwrite: true,
+    });
+    expect(w2.created).toBe(false);
+    expect(readFileSync(fileWin, "utf8")).toBe("replaced\n");
+  });
+
+  it("supports listDirectory, findEntries, grep, and fail-closed exec cwd", async () => {
+    mkdirSync(join(tmpWinDir, "pkg", ".git"), { recursive: true });
+    writeFileSync(join(tmpWinDir, "pkg", ".git", "HEAD"), "ref: refs/heads/main\nNEEDLE\n");
+    writeFileSync(join(tmpWinDir, "pkg", "hello.conf"), "alpha=1\nNEEDLE_VALUE=42\n");
+
+    const listed = await adapter.listDirectory(`${tmpPosixDir}/pkg`);
+    expect(listed.entries.some((e) => e.name === "hello.conf" && e.type === "file")).toBe(true);
+
+    const found = await adapter.findEntries(`${tmpPosixDir}/pkg`, "*.conf", 50);
+    expect(found.map((e) => e.path)).toContain("hello.conf");
+
+    const matches = await adapter.grep(`${tmpPosixDir}/pkg`, "NEEDLE", { limit: 20 });
+    // .git MUST be excluded!
+    expect(matches.map((m) => m.path)).toEqual(["hello.conf"]);
+    expect(matches[0]!.lineNumber).toBe(2);
+
+    // exec with nonexistent cwd MUST fail closed with exit 66
+    const bad = await adapter.exec("echo SHOULD_NOT_RUN", `${tmpPosixDir}/nope-missing`);
+    expect(bad.exitCode).toBe(66);
+    expect(bad.stdout).not.toContain("SHOULD_NOT_RUN");
+
+    const good = await adapter.exec("pwd -P", `${tmpPosixDir}/pkg`);
+    expect(good.exitCode).toBe(0);
+    expect(good.stdout.trim()).toContain("/pkg");
+  });
+});
