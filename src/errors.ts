@@ -91,7 +91,7 @@ export function classifyError(error: unknown): ErrorCategory {
     error instanceof Ssh2ConnectionError
     || error instanceof Ssh2CompatibilityError
     || error instanceof SftpUnavailableError
-    || /(?:Remote |Local )?(?:file|path|directory) not found|File not found|Path not found|Directory not found|Parent directory does not exist|is a directory|Not a directory|appears to be binary|Refusing to text-edit binary|Remote cwd does not exist|timed out|timeout:\d|^aborted$|Unknown background job_id|Permission denied|Access to the path .* is denied|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|Could not detect a supported remote shell|SSH connection failed|SSH transport failed|SSH client is closed|SSH command failed/i.test(
+    || /(?:Remote |Local )?(?:file|path|directory) not found|File not found|Path not found|Directory not found|Parent directory does not exist|is a directory|Not a directory|appears to be binary|Refusing to text-edit binary|Remote cwd does not exist|timed out|timeout:\d|Transfer stalled|Transfer aborted:|SFTP (?:operation|transfer) .* failed|SFTP session startup timed out|No such file|No response from server|Connection lost|^aborted$|Unknown background job_id|Permission denied|Access to the path .* is denied|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ENOSPC|EACCES|EPERM|EBUSY|ENOENT|EISDIR|EROFS|Could not detect a supported remote shell|SSH connection failed|SSH transport failed|SSH client is closed|SSH command failed/i.test(
       msg,
     )
   ) {

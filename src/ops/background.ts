@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { RemotePlatform, RemoteShell } from "../adapters/types.js";
 import { buildPowerShellInvocation, utf8BytesExpression } from "../adapters/windows.js";
 import { resolveExplicitRemotePath, shellQuote } from "../config/target.js";
-import type { ConnectionPool } from "../transport/pool.js";
+import type { ConnectionPool, PooledConnection } from "../transport/pool.js";
 
 export type BackgroundSignal = "TERM" | "KILL" | "INT" | "HUP" | "USR1" | "USR2";
 
@@ -57,13 +57,23 @@ export interface BackgroundKillResult {
 export class BackgroundJobManager {
   private readonly jobs = new Map<string, BackgroundJobRecord>();
 
+  getRecord(jobId: string): BackgroundJobRecord | undefined {
+    return this.jobs.get(jobId);
+  }
+
   listRecords(targetFilter?: string): BackgroundJobRecord[] {
     const list = [...this.jobs.values()];
     return targetFilter ? list.filter((j) => j.target === targetFilter) : list;
   }
 
-  async start(pool: ConnectionPool, input: BackgroundStartInput): Promise<BackgroundJobRecord> {
+  async start(
+    pool: ConnectionPool,
+    input: BackgroundStartInput,
+    options: { signal?: AbortSignal; onConnection?: (conn: PooledConnection) => void } = {},
+  ): Promise<BackgroundJobRecord> {
+    if (options.signal?.aborted) throw new Error("aborted");
     const conn = await pool.acquire({ target: input.target });
+    options.onConnection?.(conn);
     pool.assertWritable(conn, "ssh_bg_start");
     const cwd = resolveExplicitRemotePath(
       conn.environment.platform,
@@ -122,6 +132,7 @@ printf '%s\\t%s\\t%s\\n' "$bg_pid" "$dir" "$log"
 `;
       const res = await conn.client.runChecked(`exec sh -c ${shellQuote(script)}`, {
         timeoutSeconds: 20,
+        signal: options.signal,
       });
       const [pidStr, controlDir, logPath] = res.stdout.toString("utf8").trim().split("\t");
       const pid = Number(pidStr);
@@ -197,6 +208,7 @@ $startedTicks = $proc.StartTime.ToUniversalTime().Ticks
 `;
     const res = await conn.client.runChecked(buildPowerShellInvocation(shell, launcherScript), {
       timeoutSeconds: 20,
+      signal: options.signal,
     });
     const [pidStr, controlDir, logPath] = res.stdout.toString("utf8").trim().split("\t");
     const pid = Number(pidStr);
@@ -223,13 +235,21 @@ $startedTicks = $proc.StartTime.ToUniversalTime().Ticks
   async status(
     pool: ConnectionPool,
     jobId: string,
-    options: { tailLines?: number; byteOffset?: number; maxBytes?: number } = {},
+    options: {
+      tailLines?: number;
+      byteOffset?: number;
+      maxBytes?: number;
+      signal?: AbortSignal;
+      onConnection?: (conn: PooledConnection) => void;
+    } = {},
   ): Promise<BackgroundStatusResult> {
+    if (options.signal?.aborted) throw new Error("aborted");
     const record = this.jobs.get(jobId);
     if (!record) {
       throw new Error(`Unknown background job_id: ${jobId}`);
     }
     const conn = await pool.acquire({ target: record.target });
+    options.onConnection?.(conn);
     const maxBytes = Math.max(1_024, Math.min(256 * 1024, options.maxBytes ?? 64 * 1024));
 
     if (record.platform === "unix") {
@@ -268,6 +288,7 @@ fi
 `;
       const res = await conn.client.runChecked(`exec sh -c ${shellQuote(script)}`, {
         timeoutSeconds: 20,
+        signal: options.signal,
       });
       const raw = res.stdout.toString("utf8");
       const sep = raw.indexOf("\u001e");
@@ -364,6 +385,7 @@ if ($outBytes.Length -gt 0) { $stdout.Write($outBytes, 0, $outBytes.Length) }
 `;
     const res = await conn.client.runChecked(buildPowerShellInvocation(record.shell, psScript), {
       timeoutSeconds: 20,
+      signal: options.signal,
     });
     const raw = res.stdout.toString("utf8");
     const sep = raw.indexOf("\u001e");
@@ -397,13 +419,20 @@ if ($outBytes.Length -gt 0) { $stdout.Write($outBytes, 0, $outBytes.Length) }
   async kill(
     pool: ConnectionPool,
     jobId: string,
-    options: { signal?: BackgroundSignal; cleanup?: boolean } = {},
+    options: {
+      signal?: BackgroundSignal;
+      cleanup?: boolean;
+      abortSignal?: AbortSignal;
+      onConnection?: (conn: PooledConnection) => void;
+    } = {},
   ): Promise<BackgroundKillResult> {
+    if (options.abortSignal?.aborted) throw new Error("aborted");
     const record = this.jobs.get(jobId);
     if (!record) {
       throw new Error(`Unknown background job_id: ${jobId}`);
     }
     const conn = await pool.acquire({ target: record.target });
+    options.onConnection?.(conn);
     pool.assertWritable(conn, "ssh_bg_kill");
     const sig: BackgroundSignal = options.signal ?? "TERM";
     const cleanup = options.cleanup !== false;
@@ -443,6 +472,7 @@ printf '%s\\t%s\\t%s\\n' "$delivered" "$already_exited" "$cleaned"
 `;
       const res = await conn.client.runChecked(`exec sh -c ${shellQuote(script)}`, {
         timeoutSeconds: 15,
+        signal: options.abortSignal,
       });
       const [delStr, exitedStr, cleanedStr] = res.stdout.toString("utf8").trim().split("\t");
       const cleanedUp = cleanedStr === "1";
@@ -492,6 +522,7 @@ if (${cleanup ? "$true" : "$false"}) {
 `;
     const res = await conn.client.runChecked(buildPowerShellInvocation(record.shell, psScript), {
       timeoutSeconds: 15,
+      signal: options.abortSignal,
     });
     const [delStr, exitedStr, cleanedStr] = res.stdout.toString("utf8").trim().split("\t");
     const cleanedUp = cleanedStr === "1";

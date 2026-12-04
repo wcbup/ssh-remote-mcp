@@ -195,7 +195,7 @@ else
   printf 'No SHA-256 tool available on remote host\\n' >&2
   exit 127
 fi
-`, { signal, timeoutSeconds: 60 });
+`, { signal, timeoutSeconds: 180 });
     const hex = result.stdout.toString("utf8").trim().toLowerCase();
     if (!/^[a-f0-9]{64}$/.test(hex)) {
       throw new Error(`Invalid SHA-256 output from remote host: ${JSON.stringify(hex)}`);
@@ -668,11 +668,21 @@ exit 0
     const triggerStop = (reason: "aborted" | "timeout") => {
       if (stopReason) return;
       stopReason = reason;
+      const killAc = new AbortController();
+      const killGuard = setTimeout(() => killAc.abort(), 4_500);
+      killGuard.unref?.();
       stopPromise = this.executor
-        .run(buildUnixExecCleanupCommand(token), { timeoutSeconds: 4, captureOutput: false })
+        .run(buildUnixExecCleanupCommand(token), {
+          timeoutSeconds: 4,
+          captureOutput: false,
+          signal: killAc.signal,
+        })
         .then(() => undefined)
         .catch(() => undefined)
-        .finally(() => transportController.abort());
+        .finally(() => {
+          clearTimeout(killGuard);
+          transportController.abort();
+        });
     };
 
     const onAbort = () => triggerStop("aborted");

@@ -12,7 +12,7 @@ import {
 } from "./errors.js";
 import { BackgroundJobManager } from "./ops/background.js";
 import { editRemoteFile, readRemoteFile, writeRemoteFile } from "./ops/file-ops.js";
-import { downloadFromRemote, uploadToRemote } from "./ops/transfer.js";
+import { downloadFromRemote, type TransferProgress, uploadToRemote } from "./ops/transfer.js";
 import {
   ConnectionPool,
   type ConnectionPoolOptions,
@@ -47,6 +47,7 @@ export interface SshMcpServerContext {
 }
 
 interface ToolAuditContext {
+  target?: string;
   platform?: "unix" | "windows";
   transport?: "ssh2" | "openssh";
   degraded: boolean;
@@ -85,12 +86,68 @@ function okText(text: string): CallToolResult {
 
 function attachConnection(ctx: ToolAuditContext, conn: PooledConnection): void {
   ctx.conn = conn;
+  ctx.target ??= conn.parsed.raw;
   ctx.platform = conn.environment.platform;
   ctx.transport = conn.client.transport;
   if (conn.client.fallbackReason) {
     ctx.degraded = true;
     ctx.warnings.push(`Transport fallback (${conn.client.transport}): ${conn.client.fallbackReason}`);
   }
+}
+
+function createProgressReporter(extra: {
+  _meta?: { progressToken?: string | number };
+  sendNotification: (notification: {
+    method: "notifications/progress";
+    params: {
+      progressToken: string | number;
+      progress: number;
+      total?: number;
+      message?: string;
+    };
+  }) => Promise<void>;
+}): ((progress: TransferProgress) => void) | undefined {
+  const token = extra._meta?.progressToken;
+  if (token === undefined) return undefined;
+  let lastProgress = -1;
+  let lastSentAt = 0;
+  return (p) => {
+    const useFileUnits =
+      p.totalBytes === 0 && p.totalFiles !== undefined && p.totalFiles > 0;
+    const progress = useFileUnits ? (p.filesCompleted ?? 0) : p.transferredBytes;
+    const total = useFileUnits
+      ? p.totalFiles
+      : p.totalBytes !== undefined
+        ? Math.max(p.totalBytes, p.transferredBytes)
+        : undefined;
+    const isFinal =
+      (total !== undefined && progress >= total)
+      && (p.totalFiles === undefined || (p.filesCompleted ?? 0) >= p.totalFiles);
+
+    if (progress <= lastProgress) return;
+    const now = Date.now();
+    if (!isFinal && lastSentAt > 0 && now - lastSentAt < 250) return;
+    lastProgress = progress;
+    lastSentAt = now;
+
+    const message =
+      p.totalFiles && p.totalFiles > 1
+        ? `${p.filesCompleted ?? 0}/${p.totalFiles} files (${p.transferredBytes}${p.totalBytes !== undefined ? `/${Math.max(p.totalBytes, p.transferredBytes)}` : ""} bytes)`
+        : undefined;
+    void extra
+      .sendNotification({
+        method: "notifications/progress",
+        params: {
+          progressToken: token,
+          progress,
+          ...(total !== undefined ? { total } : {}),
+          ...(message ? { message } : {}),
+        },
+      })
+      .catch(() => {
+        // Ignore best-effort notification errors (e.g. client disconnected).
+      });
+  };
 }
 
 export function createSshMcpServer(
@@ -128,6 +185,7 @@ export function createSshMcpServer(
     const reqId = generateRequestId();
     const started = Date.now();
     const ctx: ToolAuditContext = {
+      target,
       degraded: false,
       warnings: [],
       summary: { ...initialSummary },
@@ -147,7 +205,7 @@ export function createSshMcpServer(
       audit.log({
         reqId,
         tool: toolName,
-        target,
+        target: ctx.target,
         platform: ctx.platform,
         transport: ctx.transport,
         ok: true,
@@ -171,7 +229,7 @@ export function createSshMcpServer(
       audit.log({
         reqId,
         tool: toolName,
-        target,
+        target: ctx.target,
         platform: ctx.platform,
         transport: ctx.transport,
         ok: false,
@@ -258,7 +316,7 @@ export function createSshMcpServer(
         openWorldHint: true,
       },
     },
-    async (args) =>
+    async (args, extra) =>
       runTool(
         "ssh_connect",
         args.target,
@@ -277,7 +335,7 @@ export function createSshMcpServer(
             ctx.warnings.push(...conn.warnings);
           }
           if (!args.reconnect) {
-            await conn.adapter.stat(conn.environment.home);
+            await conn.adapter.stat(conn.environment.home, extra.signal);
           }
           return okJson({
             connected: true,
@@ -873,6 +931,7 @@ export function createSshMcpServer(
               exclude: args.exclude,
               verifyChecksum: args.verify_checksum,
               preservePermissions: args.preserve_permissions,
+              onProgress: createProgressReporter(extra),
             },
             extra.signal,
           );
@@ -948,6 +1007,7 @@ export function createSshMcpServer(
               overwrite: args.overwrite,
               exclude: args.exclude,
               verifyChecksum: args.verify_checksum,
+              onProgress: createProgressReporter(extra),
             },
             extra.signal,
           );
@@ -987,19 +1047,26 @@ export function createSshMcpServer(
         openWorldHint: true,
       },
     },
-    async (args) =>
+    async (args, extra) =>
       runTool(
         "ssh_bg_start",
         args.target,
         { cwd: args.cwd, command: args.command, label: args.label },
         async (ctx) => {
-          const job = await bgManager.start(pool, {
-            target: args.target,
-            cwd: args.cwd,
-            command: args.command,
-            shell: args.shell,
-            label: args.label,
-          });
+          const job = await bgManager.start(
+            pool,
+            {
+              target: args.target,
+              cwd: args.cwd,
+              command: args.command,
+              shell: args.shell,
+              label: args.label,
+            },
+            {
+              signal: extra.signal,
+              onConnection: (conn) => attachConnection(ctx, conn),
+            },
+          );
           ctx.platform = job.platform;
           ctx.summary.jobId = job.jobId;
           return okJson(job);
@@ -1053,7 +1120,7 @@ export function createSshMcpServer(
         openWorldHint: true,
       },
     },
-    async (args) =>
+    async (args, extra) =>
       runTool(
         "ssh_bg_status",
         args.target,
@@ -1064,11 +1131,19 @@ export function createSshMcpServer(
               jobs: bgManager.listRecords(args.target),
             });
           }
+          const existing = bgManager.getRecord(args.job_id);
+          if (existing) {
+            ctx.target = existing.target;
+            ctx.platform = existing.platform;
+          }
           const st = await bgManager.status(pool, args.job_id, {
             tailLines: args.tail_lines,
             byteOffset: args.byte_offset,
             maxBytes: args.max_bytes,
+            signal: extra.signal,
+            onConnection: (conn) => attachConnection(ctx, conn),
           });
+          ctx.target = st.target;
           ctx.platform = st.platform;
           return okJson(st);
         },
@@ -1102,16 +1177,24 @@ export function createSshMcpServer(
         openWorldHint: true,
       },
     },
-    async (args) =>
+    async (args, extra) =>
       runTool(
         "ssh_bg_kill",
         undefined,
         { job_id: args.job_id, signal: args.signal, cleanup: args.cleanup },
-        async () => {
+        async (ctx) => {
+          const existing = bgManager.getRecord(args.job_id);
+          if (existing) {
+            ctx.target = existing.target;
+            ctx.platform = existing.platform;
+          }
           const res = await bgManager.kill(pool, args.job_id, {
             signal: args.signal,
             cleanup: args.cleanup,
+            abortSignal: extra.signal,
+            onConnection: (conn) => attachConnection(ctx, conn),
           });
+          ctx.target = res.target;
           return okJson(res);
         },
       ),

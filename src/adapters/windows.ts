@@ -219,14 +219,21 @@ export class WindowsAdapter implements RemoteAdapter {
     const requestStop = (reason: "aborted" | "timeout") => {
       if (stopReason) return;
       stopReason = reason;
+      const killAc = new AbortController();
+      const killGuard = setTimeout(() => killAc.abort(), 4_500);
+      killGuard.unref?.();
       stopPromise = this.executor
         .run(buildProcessTreeKillCommand(this.shell, token), {
           timeoutSeconds: 4,
           captureOutput: false,
+          signal: killAc.signal,
         })
         .then(() => undefined)
         .catch(() => undefined)
-        .finally(() => transportController.abort());
+        .finally(() => {
+          clearTimeout(killGuard);
+          transportController.abort();
+        });
     };
     const onAbort = () => requestStop("aborted");
 
@@ -339,7 +346,7 @@ try {
   $fs.Dispose()
   $sha.Dispose()
 }
-`, { signal, timeoutSeconds: 60 });
+`, { signal, timeoutSeconds: 180 });
     const hex = res.stdout.toString("utf8").trim().toLowerCase();
     if (!/^[a-f0-9]{64}$/.test(hex)) {
       throw new Error(`Invalid SHA-256 output from remote Windows host: ${JSON.stringify(hex)}`);

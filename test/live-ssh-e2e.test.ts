@@ -13,6 +13,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  truncateSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -26,6 +27,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { AuditLogger } from "../src/audit/logger.js";
 import { PolicyStore } from "../src/config/hosts-policy.js";
+import { downloadFromRemote, uploadToRemote } from "../src/ops/transfer.js";
 import { createSshMcpServer, type SshMcpServerContext } from "../src/server.js";
 
 const { Server: SshServer, utils } = ssh2;
@@ -39,20 +41,56 @@ function fromSftpPath(p: string): string {
   return win32.normalize(p);
 }
 
+interface SftpFaultControl {
+  delayWriteMs: number;
+  delayReadMs: number;
+  stallWrites: boolean;
+  stallReads: boolean;
+}
+
 interface TestSshServerHandle {
   port: number;
   hostPubKeyLine: string;
   activeConnections: Set<Connection>;
+  sftpControl: SftpFaultControl;
   /** Drop the next incoming SSH session request BEFORE opening the channel (simulates half-open NAT timeout). */
   dropNextSessionPreFlight: () => void;
   close: () => Promise<void>;
 }
 
-function attachRealSftp(acceptSftp: () => ssh2.SFTPWrapper): void {
+function attachRealSftp(acceptSftp: () => ssh2.SFTPWrapper, control: SftpFaultControl): void {
   const sftp = acceptSftp();
+  let closed = false;
   let nextHandleId = 1;
   const openFiles = new Map<string, { fd: number; path: string }>();
   const openDirs = new Map<string, { path: string; entries: string[]; done: boolean }>();
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  const closeAllHandles = () => {
+    if (closed) return;
+    closed = true;
+    for (const t of pendingTimers) clearTimeout(t);
+    pendingTimers.clear();
+    for (const f of openFiles.values()) {
+      try {
+        closeSync(f.fd);
+      } catch {}
+    }
+    openFiles.clear();
+    openDirs.clear();
+  };
+  sftp.on("close", closeAllHandles);
+  sftp.on("end", closeAllHandles);
+  sftp.on("error", closeAllHandles);
+
+  const schedule = (ms: number, fn: () => void) => {
+    const t = setTimeout(() => {
+      pendingTimers.delete(t);
+      if (!closed) fn();
+    }, ms);
+    t.unref?.();
+    pendingTimers.add(t);
+  };
 
   const makeHandle = () => {
     const buf = Buffer.alloc(4);
@@ -136,27 +174,43 @@ function attachRealSftp(acceptSftp: () => ssh2.SFTPWrapper): void {
       sftp.status(reqid, STATUS_CODE.FAILURE);
     }
   });
+  sftp.on("SETSTAT", (reqid) => {
+    sftp.status(reqid, STATUS_CODE.OK);
+  });
+  sftp.on("FSETSTAT", (reqid) => {
+    sftp.status(reqid, STATUS_CODE.OK);
+  });
   sftp.on("READ", (reqid, handle, offset, length) => {
-    const entry = openFiles.get(keyOf(handle));
-    if (!entry) return sftp.status(reqid, STATUS_CODE.FAILURE);
-    try {
-      const buf = Buffer.alloc(length);
-      const n = readSync(entry.fd, buf, 0, length, offset);
-      if (n === 0) sftp.status(reqid, STATUS_CODE.EOF);
-      else sftp.data(reqid, buf.subarray(0, n));
-    } catch {
-      sftp.status(reqid, STATUS_CODE.FAILURE);
-    }
+    if (control.stallReads) return;
+    const execute = () => {
+      const entry = openFiles.get(keyOf(handle));
+      if (!entry) return sftp.status(reqid, STATUS_CODE.FAILURE);
+      try {
+        const buf = Buffer.alloc(length);
+        const n = readSync(entry.fd, buf, 0, length, offset);
+        if (n === 0) sftp.status(reqid, STATUS_CODE.EOF);
+        else sftp.data(reqid, buf.subarray(0, n));
+      } catch {
+        sftp.status(reqid, STATUS_CODE.FAILURE);
+      }
+    };
+    if (control.delayReadMs > 0) schedule(control.delayReadMs, execute);
+    else execute();
   });
   sftp.on("WRITE", (reqid, handle, offset, data) => {
-    const entry = openFiles.get(keyOf(handle));
-    if (!entry) return sftp.status(reqid, STATUS_CODE.FAILURE);
-    try {
-      writeSync(entry.fd, data, 0, data.length, offset);
-      sftp.status(reqid, STATUS_CODE.OK);
-    } catch {
-      sftp.status(reqid, STATUS_CODE.FAILURE);
-    }
+    if (control.stallWrites) return;
+    const execute = () => {
+      const entry = openFiles.get(keyOf(handle));
+      if (!entry) return sftp.status(reqid, STATUS_CODE.FAILURE);
+      try {
+        writeSync(entry.fd, data, 0, data.length, offset);
+        sftp.status(reqid, STATUS_CODE.OK);
+      } catch {
+        sftp.status(reqid, STATUS_CODE.FAILURE);
+      }
+    };
+    if (control.delayWriteMs > 0) schedule(control.delayWriteMs, execute);
+    else execute();
   });
   sftp.on("OPENDIR", (reqid, path) => {
     try {
@@ -207,6 +261,12 @@ async function startTestSshServer(options: {
 }): Promise<TestSshServerHandle> {
   const keyPair = utils.generateKeyPairSync("ed25519");
   const activeConnections = new Set<Connection>();
+  const sftpControl: SftpFaultControl = {
+    delayWriteMs: 0,
+    delayReadMs: 0,
+    stallWrites: false,
+    stallReads: false,
+  };
   let failNextSessionPreFlight = false;
 
   const server = new SshServer(
@@ -268,7 +328,7 @@ async function startTestSshServer(options: {
               rejectSftp();
               return;
             }
-            attachRealSftp(acceptSftp);
+            attachRealSftp(acceptSftp, sftpControl);
           });
 
           session.on("exec", (acceptExec, _rejectExec, info) => {
@@ -336,6 +396,7 @@ async function startTestSshServer(options: {
     port,
     hostPubKeyLine,
     activeConnections,
+    sftpControl,
     dropNextSessionPreFlight: () => {
       failNextSessionPreFlight = true;
     },
@@ -725,27 +786,62 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
   });
 
   it("streams single files and recursive directories via SFTP and falls back to pipe when SFTP is unavailable", async () => {
-    // 1. SFTP binary upload + SHA-256 verification + overwrite=false guard
-    const binData = randomBytes(128 * 1024);
+    // 1. SFTP binary upload + SHA-256 verification + progress notifications + overwrite=false guard
+    const binData = randomBytes(512 * 1024);
     const expectedHash = createHash("sha256").update(binData).digest("hex");
     const localBin = join(localSandbox, "artifact.bin");
     const remoteBin = join(remoteSandbox, "uploads", "artifact.bin");
     writeFileSync(localBin, binData);
 
-    const up = await mcpClient.callTool({
-      name: "ssh_upload",
-      arguments: {
-        target: "main-box",
-        local_path: localBin,
-        remote_path: remoteBin,
+    const uploadProgressEvents: Array<{ progress: number; total?: number }> = [];
+    const up = await mcpClient.callTool(
+      {
+        name: "ssh_upload",
+        arguments: {
+          target: "main-box",
+          local_path: localBin,
+          remote_path: remoteBin,
+        },
       },
-    });
+      undefined,
+      {
+        onprogress: (p) => uploadProgressEvents.push(p),
+      },
+    );
     expect(up.isError).not.toBe(true);
     const upData = JSON.parse(getText(up as never));
     expect(upData.transport).toBe("sftp");
     expect(upData.bytesTransferred).toBe(binData.length);
     expect(upData.sha256).toBe(expectedHash);
     expect(upData.checksumVerified).toBe(true);
+    expect(uploadProgressEvents.length).toBeGreaterThan(0);
+    expect(uploadProgressEvents.at(-1)?.progress).toBe(binData.length);
+
+    // 0-byte empty file upload + download via SFTP
+    const localEmpty = join(localSandbox, "empty.txt");
+    const remoteEmpty = join(remoteSandbox, "uploads", "empty.txt");
+    const downloadedEmpty = join(localSandbox, "empty-dl.txt");
+    writeFileSync(localEmpty, "");
+    const upEmpty = await mcpClient.callTool({
+      name: "ssh_upload",
+      arguments: {
+        target: "main-box",
+        local_path: localEmpty,
+        remote_path: remoteEmpty,
+      },
+    });
+    expect(upEmpty.isError, getText(upEmpty as never)).not.toBe(true);
+    expect(JSON.parse(getText(upEmpty as never)).bytesTransferred).toBe(0);
+    const dlEmpty = await mcpClient.callTool({
+      name: "ssh_download",
+      arguments: {
+        target: "main-box",
+        remote_path: remoteEmpty,
+        local_path: downloadedEmpty,
+      },
+    });
+    expect(dlEmpty.isError, getText(dlEmpty as never)).not.toBe(true);
+    expect(readFileSync(downloadedEmpty).length).toBe(0);
 
     // Overwrite default false blocks second upload
     const upAgain = await mcpClient.callTool({
@@ -759,22 +855,44 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     expect(upAgain.isError).toBe(true);
     expect(getText(upAgain as never)).toMatch(/already exists/i);
 
-    // SFTP download back to local + SHA-256 verification
-    const downloadedBin = join(localSandbox, "downloaded.bin");
-    const dl = await mcpClient.callTool({
-      name: "ssh_download",
+    // Overwrite=true replaces existing remote file atomically
+    const upOverwrite = await mcpClient.callTool({
+      name: "ssh_upload",
       arguments: {
         target: "main-box",
+        local_path: localBin,
         remote_path: remoteBin,
-        local_path: downloadedBin,
+        overwrite: true,
       },
     });
+    expect(upOverwrite.isError, getText(upOverwrite as never)).not.toBe(true);
+    expect(JSON.parse(getText(upOverwrite as never)).checksumVerified).toBe(true);
+
+    // SFTP download back to local + progress notifications + SHA-256 verification
+    const downloadedBin = join(localSandbox, "downloaded.bin");
+    const downloadProgressEvents: Array<{ progress: number; total?: number }> = [];
+    const dl = await mcpClient.callTool(
+      {
+        name: "ssh_download",
+        arguments: {
+          target: "main-box",
+          remote_path: remoteBin,
+          local_path: downloadedBin,
+        },
+      },
+      undefined,
+      {
+        onprogress: (p) => downloadProgressEvents.push(p),
+      },
+    );
     expect(dl.isError).not.toBe(true);
     const dlData = JSON.parse(getText(dl as never));
     expect(dlData.transport).toBe("sftp");
     expect(dlData.sha256).toBe(expectedHash);
     expect(dlData.checksumVerified).toBe(true);
     expect(readFileSync(downloadedBin).equals(binData)).toBe(true);
+    expect(downloadProgressEvents.length).toBeGreaterThan(0);
+    expect(downloadProgressEvents.at(-1)?.progress).toBe(binData.length);
 
     // 2. Recursive directory upload + download with exclude
     const localBundle = join(localSandbox, "bundle");
@@ -786,17 +904,28 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     writeFileSync(join(localBundle, "debug.log"), "ignored-log");
 
     const remoteBundle = join(remoteSandbox, "remote-bundle");
-    const upDir = await mcpClient.callTool({
-      name: "ssh_upload",
-      arguments: {
-        target: "main-box",
-        local_path: localBundle,
-        remote_path: remoteBundle,
-        recursive: true,
-        exclude: [".git", "*.log"],
+    const dirProgress: number[] = [];
+    const upDir = await mcpClient.callTool(
+      {
+        name: "ssh_upload",
+        arguments: {
+          target: "main-box",
+          local_path: localBundle,
+          remote_path: remoteBundle,
+          recursive: true,
+          exclude: [".git", "*.log"],
+        },
       },
-    });
+      undefined,
+      {
+        onprogress: (p) => dirProgress.push(p.progress),
+      },
+    );
     expect(upDir.isError).not.toBe(true);
+    // Verify strictly monotonic progress values (no duplicate progress notifications)
+    for (let i = 1; i < dirProgress.length; i++) {
+      expect(dirProgress[i]!).toBeGreaterThan(dirProgress[i - 1]!);
+    }
     const upDirData = JSON.parse(getText(upDir as never));
     expect(upDirData.transport).toBe("sftp");
     expect(upDirData.filesTransferred).toBe(2);
@@ -933,9 +1062,209 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     const killed = JSON.parse(getText(killRes as never));
     expect(killed.delivered || killed.alreadyExited).toBe(true);
     expect(killed.cleanedUp).toBe(true);
+
+    // Verify ssh_bg_start, ssh_bg_status, and ssh_bg_kill all recorded target, platform, and transport in audit.jsonl
+    await mcpCtx.audit.flush();
+    const bgAuditEntries = readFileSync(auditPath, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l))
+      .filter((r) => r.tool === "ssh_bg_start" || r.tool === "ssh_bg_status" || r.tool === "ssh_bg_kill");
+    for (const toolName of ["ssh_bg_start", "ssh_bg_status", "ssh_bg_kill"]) {
+      const entry = [...bgAuditEntries].reverse().find((r) => r.tool === toolName && r.ok === true);
+      expect(entry, `missing ok audit entry for ${toolName}`).toBeDefined();
+      expect(entry.target).toBe("main-box");
+      expect(entry.platform).toBe("windows");
+      expect(entry.transport).toBe("ssh2");
+    }
   }, 30_000);
 
-  it("auto-reconnects once transparently on pre-flight stale socket drop and records degraded audit entry", async () => {
+  it("aborts SFTP fastPut/fastGet on AbortSignal and stall watchdog, cleans up temp files, and keeps pool healthy", async () => {
+    const cancelRemoteDir = join(remoteSandbox, "cancel-test");
+    const cancelLocalDir = join(localSandbox, "cancel-test");
+    mkdirSync(cancelRemoteDir, { recursive: true });
+    mkdirSync(cancelLocalDir, { recursive: true });
+
+    const payload = randomBytes(1536 * 1024); // 1.5 MiB across 48 x 32KB chunks
+    const localSrc = join(cancelLocalDir, "big.bin");
+    writeFileSync(localSrc, payload);
+
+    // 1. Mid-transfer AbortSignal cancellation on upload
+    const conn = await mcpCtx.pool.acquire({ target: "main-box" });
+    const abortedRemoteDst = join(cancelRemoteDir, "aborted-up.bin");
+    mainServer.sftpControl.delayWriteMs = 150;
+    try {
+      const ac = new AbortController();
+      const abortTimer = setTimeout(() => ac.abort(), 80);
+      await expect(
+        uploadToRemote(
+          mcpCtx.pool,
+          conn,
+          { localPath: localSrc, remotePath: abortedRemoteDst },
+          ac.signal,
+        ),
+      ).rejects.toThrow(/aborted/i);
+      clearTimeout(abortTimer);
+    } finally {
+      mainServer.sftpControl.delayWriteMs = 0;
+    }
+    expect(existsSync(abortedRemoteDst)).toBe(false);
+    expect(readdirSync(cancelRemoteDir).filter((n) => n.includes(".ssh-mcp-up."))).toEqual([]);
+
+    // 2. Stall watchdog timeout on upload (server stops acknowledging WRITE)
+    const stalledRemoteDst = join(cancelRemoteDir, "stalled-up.bin");
+    mainServer.sftpControl.stallWrites = true;
+    try {
+      await expect(
+        uploadToRemote(mcpCtx.pool, conn, {
+          localPath: localSrc,
+          remotePath: stalledRemoteDst,
+          stallTimeoutMs: 250,
+        }),
+      ).rejects.toThrow(/Transfer stalled/i);
+    } finally {
+      mainServer.sftpControl.stallWrites = false;
+    }
+    expect(existsSync(stalledRemoteDst)).toBe(false);
+    expect(readdirSync(cancelRemoteDir).filter((n) => n.includes(".ssh-mcp-up."))).toEqual([]);
+
+    // 3. Mid-transfer AbortSignal cancellation & stall watchdog on download
+    const remoteSrc = join(cancelRemoteDir, "remote-big.bin");
+    writeFileSync(remoteSrc, payload);
+
+    const abortedLocalDst = join(cancelLocalDir, "aborted-dl.bin");
+    mainServer.sftpControl.delayReadMs = 150;
+    try {
+      const ac = new AbortController();
+      const abortTimer = setTimeout(() => ac.abort(), 80);
+      await expect(
+        downloadFromRemote(
+          conn,
+          { remotePath: remoteSrc, localPath: abortedLocalDst },
+          ac.signal,
+        ),
+      ).rejects.toThrow(/aborted/i);
+      clearTimeout(abortTimer);
+    } finally {
+      mainServer.sftpControl.delayReadMs = 0;
+    }
+    expect(existsSync(abortedLocalDst)).toBe(false);
+    expect(readdirSync(cancelLocalDir).filter((n) => n.includes(".ssh-mcp-dl."))).toEqual([]);
+
+    const stalledLocalDst = join(cancelLocalDir, "stalled-dl.bin");
+    mainServer.sftpControl.stallReads = true;
+    try {
+      await expect(
+        downloadFromRemote(conn, {
+          remotePath: remoteSrc,
+          localPath: stalledLocalDst,
+          stallTimeoutMs: 250,
+        }),
+      ).rejects.toThrow(/Transfer stalled/i);
+    } finally {
+      mainServer.sftpControl.stallReads = false;
+    }
+    expect(existsSync(stalledLocalDst)).toBe(false);
+    expect(readdirSync(cancelLocalDir).filter((n) => n.includes(".ssh-mcp-dl."))).toEqual([]);
+
+    // 4. MCP-level notifications/cancelled flow (Client AbortSignal -> server extra.signal)
+    const mcpCancelDst = join(cancelRemoteDir, "mcp-cancelled-up.bin");
+    mainServer.sftpControl.delayWriteMs = 150;
+    try {
+      const ac = new AbortController();
+      const abortTimer = setTimeout(() => ac.abort(), 100);
+      await expect(
+        mcpClient.callTool(
+          {
+            name: "ssh_upload",
+            arguments: {
+              target: "main-box",
+              local_path: localSrc,
+              remote_path: mcpCancelDst,
+            },
+          },
+          undefined,
+          { signal: ac.signal },
+        ),
+      ).rejects.toThrow();
+      clearTimeout(abortTimer);
+      // Allow server-side abort handler + remote temp cleanup to settle
+      await new Promise((r) => setTimeout(r, 500));
+    } finally {
+      mainServer.sftpControl.delayWriteMs = 0;
+    }
+    expect(existsSync(mcpCancelDst)).toBe(false);
+    expect(readdirSync(cancelRemoteDir).filter((n) => n.includes(".ssh-mcp-up."))).toEqual([]);
+
+    // 5. Source file truncated mid-upload must abort immediately instead of infinite 0-byte loop
+    const shrinkSrc = join(cancelLocalDir, "shrinking.bin");
+    const shrinkDst = join(cancelRemoteDir, "shrinking-out.bin");
+    writeFileSync(shrinkSrc, randomBytes(1536 * 1024));
+    mainServer.sftpControl.delayWriteMs = 120;
+    try {
+      const truncateTimer = setTimeout(() => {
+        try {
+          truncateSync(shrinkSrc, 64 * 1024);
+        } catch {}
+      }, 60);
+      await expect(
+        uploadToRemote(mcpCtx.pool, conn, {
+          localPath: shrinkSrc,
+          remotePath: shrinkDst,
+          stallTimeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/source file shrank/i);
+      clearTimeout(truncateTimer);
+    } finally {
+      mainServer.sftpControl.delayWriteMs = 0;
+    }
+    expect(existsSync(shrinkDst)).toBe(false);
+    expect(readdirSync(cancelRemoteDir).filter((n) => n.includes(".ssh-mcp-up."))).toEqual([]);
+    // Verify local srcHandle was cleanly closed (no lingering fastXfer spin/fd leak on Windows)
+    unlinkSync(shrinkSrc);
+    expect(existsSync(shrinkSrc)).toBe(false);
+
+    // 6. Mid-transfer TCP disconnect classifies as TRANSPORT_LOST_IN_FLIGHT and never resurrects evicted client
+    const dropDst = join(cancelRemoteDir, "dropped-up.bin");
+    mainServer.sftpControl.delayWriteMs = 150;
+    try {
+      const uploadPromise = mcpClient.callTool({
+        name: "ssh_upload",
+        arguments: {
+          target: "main-box",
+          local_path: localSrc,
+          remote_path: dropDst,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      for (const serverConn of mainServer.activeConnections) {
+        serverConn.end();
+      }
+      const dropRes = await uploadPromise;
+      expect(dropRes.isError).toBe(true);
+      expect(getText(dropRes as never)).toContain("[TRANSPORT_LOST_IN_FLIGHT]");
+    } finally {
+      mainServer.sftpControl.delayWriteMs = 0;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    // Verify cleanupRemoteTempFallback did NOT resurrect a zombie SSH connection on the evicted client!
+    expect(mainServer.activeConnections.size).toBe(0);
+    expect(existsSync(dropDst)).toBe(false);
+
+    // 7. Pooled SSH connection cleanly reconnects and remains healthy for subsequent calls
+    const check = await mcpClient.callTool({
+      name: "ssh_exec",
+      arguments: {
+        target: "main-box",
+        cwd: cancelRemoteDir,
+        command: "Write-Output POOL_HEALTHY_AFTER_CANCEL",
+      },
+    });
+    expect(check.isError, getText(check as never)).not.toBe(true);
+    expect(getText(check as never)).toContain("POOL_HEALTHY_AFTER_CANCEL");
+  }, 30_000);
+
+  it("auto-reconnects once transparently on pre-flight stale socket drop for both exec and SFTP", async () => {
     // Ensure main-box has an active pooled connection first
     const warm = await mcpClient.callTool({
       name: "ssh_exec",
@@ -943,7 +1272,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     });
     expect(warm.isError, getText(warm as never)).not.toBe(true);
 
-    // Simulate half-open NAT timeout: next session open is rejected + socket closed before channel starts
+    // 1. Pre-flight stale drop before ssh_exec
     mainServer.dropNextSessionPreFlight();
 
     const recovered = await mcpClient.callTool({
@@ -953,6 +1282,24 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     expect(recovered.isError, getText(recovered as never)).not.toBe(true);
     expect(getText(recovered as never)).toContain("PREFLIGHT_RECOVERED");
 
+    // 2. Pre-flight stale drop before ssh_upload must auto-reconnect and keep SFTP (NOT degrade to pipe!)
+    mainServer.dropNextSessionPreFlight();
+    const sftpRetryLocal = join(localSandbox, "preflight-sftp.txt");
+    const sftpRetryRemote = join(remoteSandbox, "preflight-sftp.txt");
+    writeFileSync(sftpRetryLocal, "sftp-preflight-recovery-ok\n");
+    const recoveredUpload = await mcpClient.callTool({
+      name: "ssh_upload",
+      arguments: {
+        target: "main-box",
+        local_path: sftpRetryLocal,
+        remote_path: sftpRetryRemote,
+      },
+    });
+    expect(recoveredUpload.isError, getText(recoveredUpload as never)).not.toBe(true);
+    const recoveredUploadData = JSON.parse(getText(recoveredUpload as never));
+    expect(recoveredUploadData.transport).toBe("sftp");
+    expect(recoveredUploadData.checksumVerified).toBe(true);
+
     // Verify pool kept the refreshed connection (no orphaned duplicate) and audit logged degraded=true
     await mcpCtx.audit.flush();
     const lines = readFileSync(auditPath, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
@@ -961,6 +1308,11 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     );
     expect(preflightEntry).toBeDefined();
     expect(preflightEntry.warnings.some((w: string) => /Auto-reconnected/i.test(w))).toBe(true);
+    const sftpPreflightEntry = [...lines].reverse().find(
+      (r) => r.tool === "ssh_upload" && r.degraded === true && Array.isArray(r.warnings),
+    );
+    expect(sftpPreflightEntry).toBeDefined();
+    expect(sftpPreflightEntry.warnings.some((w: string) => /Auto-reconnected/i.test(w))).toBe(true);
   }, 25_000);
 
   it("reports TRANSPORT_LOST_IN_FLIGHT if connection drops mid-command and writes redacted structured audit logs", async () => {

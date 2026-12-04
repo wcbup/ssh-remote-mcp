@@ -461,6 +461,10 @@ export class Ssh2Client implements SshRemoteClient {
       release();
       throw error;
     }
+    if (signal?.aborted) {
+      release();
+      throw new Error("aborted");
+    }
 
     let sftp: SFTPWrapper;
     const trackPreFlight = allowStaleRetry && hadExistingConnection;
@@ -475,24 +479,61 @@ export class Ssh2Client implements SshRemoteClient {
     try {
       sftp = await new Promise<SFTPWrapper>((resolvePromise, reject) => {
         let settled = false;
+        let openTimeout: ReturnType<typeof setTimeout> | undefined;
+        const clearOpenTimer = () => {
+          if (openTimeout) {
+            clearTimeout(openTimeout);
+            openTimeout = undefined;
+          }
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          clearOpenTimer();
+          connection.removeListener("close", onClose);
+          finishPreFlight();
+          reject(new Error("aborted"));
+        };
         const onClose = () => {
           if (settled) return;
           settled = true;
-          finishPreFlight();
+          clearOpenTimer();
+          signal?.removeEventListener("abort", onAbort);
           if (allowStaleRetry && hadExistingConnection) {
             this.invalidateConnection(connection);
+            finishPreFlight();
             reject(new PreFlightStaleConnectionError("connection closed before SFTP session opened"));
             return;
           }
+          finishPreFlight();
           reject(new Ssh2ConnectionError("ssh2 connection closed before SFTP session opened"));
         };
+        openTimeout = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          connection.removeListener("close", onClose);
+          signal?.removeEventListener("abort", onAbort);
+          if (allowStaleRetry && hadExistingConnection) {
+            this.invalidateConnection(connection);
+            finishPreFlight();
+            reject(new PreFlightStaleConnectionError("SFTP session startup timed out after 20s"));
+            return;
+          }
+          finishPreFlight();
+          reject(new Ssh2ConnectionError("SFTP session startup timed out after 20s"));
+        }, 20_000);
+        openTimeout.unref?.();
         connection.once("close", onClose);
+        signal?.addEventListener("abort", onAbort, { once: true });
         try {
           connection.sftp((err, wrapper) => {
+            clearOpenTimer();
             connection.removeListener("close", onClose);
-            finishPreFlight();
+            signal?.removeEventListener("abort", onAbort);
             if (settled) {
+              finishPreFlight();
               try {
+                wrapper?.on("error", () => {});
                 wrapper?.end();
               } catch {}
               return;
@@ -500,15 +541,20 @@ export class Ssh2Client implements SshRemoteClient {
             settled = true;
             if (err || !wrapper) {
               const errMsg = err ? err.message : "no SFTP wrapper";
-              if (
+              const isPreFlightStaleErr =
                 allowStaleRetry
                 && hadExistingConnection
-                && /not connected|closed|socket/i.test(errMsg)
-              ) {
+                && !/unable to start subsystem|received exit code/i.test(errMsg)
+                && /not connected|closed|socket|channel open failure|channel is not open|unexpected sftp session termination|no response from server/i.test(
+                  errMsg,
+                );
+              if (isPreFlightStaleErr) {
                 this.invalidateConnection(connection);
+                finishPreFlight();
                 reject(new PreFlightStaleConnectionError(errMsg, { cause: err }));
                 return;
               }
+              finishPreFlight();
               reject(
                 new SftpUnavailableError(
                   `SFTP subsystem unavailable: ${errMsg}`,
@@ -517,18 +563,24 @@ export class Ssh2Client implements SshRemoteClient {
               );
               return;
             }
+            finishPreFlight();
+            // Prevent unhandled EventEmitter 'error' crashes if remote SFTP emits protocol error.
+            wrapper.on("error", () => {});
             resolvePromise(wrapper);
           });
         } catch (err) {
+          clearOpenTimer();
           connection.removeListener("close", onClose);
-          finishPreFlight();
+          signal?.removeEventListener("abort", onAbort);
           settled = true;
           const msg = errorText(err);
           if (allowStaleRetry && hadExistingConnection && /not connected|closed/i.test(msg)) {
             this.invalidateConnection(connection);
+            finishPreFlight();
             reject(new PreFlightStaleConnectionError(msg, { cause: err }));
             return;
           }
+          finishPreFlight();
           reject(new SftpUnavailableError(`SFTP failed to start: ${msg}`, { cause: err }));
         }
       });
@@ -597,7 +649,31 @@ export class Ssh2Client implements SshRemoteClient {
       : undefined;
     const maxOutputBytes = options.maxOutputBytes;
 
-    const release = await this.acquireChannel(options.signal);
+    let release: () => void;
+    if (options.timeoutSeconds !== undefined) {
+      const queueAc = new AbortController();
+      let queueTimedOut = false;
+      const onOuterAbort = () => queueAc.abort();
+      options.signal?.addEventListener("abort", onOuterAbort, { once: true });
+      const queueTimer = setTimeout(() => {
+        queueTimedOut = true;
+        queueAc.abort();
+      }, options.timeoutSeconds * 1_000);
+      queueTimer.unref?.();
+      try {
+        release = await this.acquireChannel(queueAc.signal);
+      } catch (error) {
+        if (queueTimedOut && !options.signal?.aborted) {
+          throw new Error(`timeout:${options.timeoutSeconds}`);
+        }
+        throw error;
+      } finally {
+        clearTimeout(queueTimer);
+        options.signal?.removeEventListener("abort", onOuterAbort);
+      }
+    } else {
+      release = await this.acquireChannel(options.signal);
+    }
     const hadExistingConnection = this.connection !== undefined;
     let connection: RawSsh2Client;
     try {

@@ -35,6 +35,10 @@ describe("error classification and formatting", () => {
     expect(classifyError(new InFlightTransportError("dropped"))).toBe("TRANSPORT_LOST_IN_FLIGHT");
     expect(classifyError(new Error("Remote file not found: /nope"))).toBe("REMOTE_ERROR");
     expect(classifyError(new Error("Command timed out after 60s"))).toBe("REMOTE_ERROR");
+    expect(classifyError(new Error("Transfer stalled with no progress for 60s (aborted cleanly)"))).toBe("REMOTE_ERROR");
+    expect(classifyError(new Error("Transfer aborted: source file shrank or reached unexpected EOF during transfer"))).toBe("REMOTE_ERROR");
+    expect(classifyError(new Error("SFTP operation 'rename' failed: Failure"))).toBe("REMOTE_ERROR");
+    expect(classifyError(new Error("aborted"))).toBe("REMOTE_ERROR");
     expect(classifyError(new Error("SSH command failed (1): Permission denied"))).toBe("REMOTE_ERROR");
   });
 
