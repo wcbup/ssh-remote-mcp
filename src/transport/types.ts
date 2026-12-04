@@ -78,6 +78,8 @@ export interface SshRemoteClient extends SshExecutor {
    */
   withSftp?<T>(fn: (sftp: SFTPWrapper) => Promise<T>, signal?: AbortSignal): Promise<T>;
   onDisconnect?(listener: SshDisconnectListener): () => void;
+  /** Drain non-fatal runtime warnings (e.g. automatic pre-flight stale reconnects) for audit logging. */
+  drainTransientWarnings?(): string[];
   dispose(): Promise<void>;
 }
 

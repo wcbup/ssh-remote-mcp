@@ -19,6 +19,10 @@ describe.skipIf(!existsSync(DIST_ENTRY))("Compiled dist/index.js stdio MCP smoke
     const client = new McpClient({ name: "stdio-smoke-client", version: "1.0.0" });
     try {
       await client.connect(transport);
+      const instructions = client.getInstructions();
+      expect(instructions).toContain("MCP_INTERNAL_ERROR");
+      expect(instructions).toContain("SSH MCP Feedback");
+
       const listed = await client.listTools();
       expect(listed.tools).toHaveLength(15);
 

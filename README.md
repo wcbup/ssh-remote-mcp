@@ -10,7 +10,7 @@ Connects your agent to multiple remote **Linux/Unix** (Bash, Zsh, POSIX `sh`, Al
 - **Streaming upload / download**: direct local disk ↔ remote disk transfers (never touches LLM context), SFTP over the pooled `ssh2` connection with automatic pipe fallback for minimal hosts lacking `sftp-server`, recursive directories with `exclude`, path-traversal protection, and SHA-256 verification
 - **Dual transport engine**: persistent `ssh2` primary (resolving `~/.ssh/config` via `ssh -G`, multi-hop `ProxyJump`, strict `known_hosts`, OpenSSH Agent, encrypted key passphrases, and local password credentials) with automatic OpenSSH CLI fallback for `ProxyCommand`, `CertificateFile`, hardware keys, etc.
 - **Detached remote background jobs**: survive SSH disconnects; support incremental log reading and real remote process-group / Windows process-tree termination
-- **Zero-LLM-secret policy & audit log**: passwords/passphrases live strictly in local config/env vars (never in tool parameters), optional per-host `readOnly: true` / `allowHosts` / `denyHosts`, and redacted JSONL audit logging
+- **Zero-LLM-secret policy, error diagnostics & audit log**: passwords/passphrases live strictly in local config/env vars (never in tool parameters), optional per-host `readOnly: true` / `allowHosts` / `denyHosts`, structured error categories (`VALIDATION_ERROR`, `POLICY_BLOCKED`, `CONFLICT`, `AUTH_OR_HOSTKEY_ERROR`, `TRANSPORT_LOST_IN_FLIGHT`, `REMOTE_ERROR`, `MCP_INTERNAL_ERROR`) with `req-xxxxxx` correlation IDs, safe single-retry pre-flight reconnect on stale half-open sockets, and rotating redacted JSONL audit logging (10 MiB rotation)
 
 ---
 

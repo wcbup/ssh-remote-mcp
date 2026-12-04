@@ -1,29 +1,42 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import type { ErrorCategory } from "../errors.js";
 
 export interface AuditRecord {
   timestamp: string;
+  reqId: string;
   tool: string;
   target?: string;
+  platform?: "unix" | "windows";
+  transport?: "ssh2" | "openssh";
   ok: boolean;
   durationMs: number;
+  degraded?: boolean;
+  warnings?: string[];
   summary?: Record<string, unknown>;
+  errorCategory?: ErrorCategory;
   error?: string;
 }
+
+const DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024; // 10 MiB
 
 export class AuditLogger {
   private readonly filePath?: string;
   private readonly redactFn: (text: string) => string;
+  private readonly maxBytes: number;
   private dirEnsured = false;
   private writeWarned = false;
+  private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(
     filePath: string | undefined,
     redactFn: (text: string) => string = (t) => t,
+    options: { maxBytes?: number } = {},
   ) {
     this.filePath = filePath;
     this.redactFn = redactFn;
+    this.maxBytes = options.maxBytes ?? DEFAULT_MAX_LOG_BYTES;
   }
 
   private sanitizeValue(value: unknown): unknown {
@@ -48,17 +61,42 @@ export class AuditLogger {
     return value;
   }
 
+  private rotateIfNeeded(): void {
+    if (!this.filePath || this.maxBytes <= 0) return;
+    try {
+      const st = statSync(this.filePath);
+      if (st.size < this.maxBytes) return;
+      const backup = `${this.filePath}.1`;
+      try {
+        unlinkSync(backup);
+      } catch {}
+      renameSync(this.filePath, backup);
+    } catch {
+      // File does not exist yet or cannot be rotated; proceed with append.
+    }
+  }
+
   log(entry: Omit<AuditRecord, "timestamp">): void {
     if (!this.filePath) return;
+    const warnings = entry.warnings
+      ?.filter((w) => Boolean(w && w.trim()))
+      .map((w) => this.redactFn(w).slice(0, 400));
+
     const record: AuditRecord = {
       timestamp: new Date().toISOString(),
+      reqId: entry.reqId,
       tool: entry.tool,
       target: entry.target,
+      platform: entry.platform,
+      transport: entry.transport,
       ok: entry.ok,
       durationMs: Math.round(entry.durationMs),
+      degraded: entry.degraded || (warnings && warnings.length > 0) ? true : undefined,
+      warnings: warnings && warnings.length > 0 ? warnings : undefined,
       summary: entry.summary
         ? (this.sanitizeValue(entry.summary) as Record<string, unknown>)
         : undefined,
+      errorCategory: entry.errorCategory,
       error: entry.error ? this.redactFn(entry.error).slice(0, 800) : undefined,
     };
 
@@ -73,9 +111,18 @@ export class AuditLogger {
     }
 
     const line = `${JSON.stringify(record)}\n`;
-    void appendFile(this.filePath, line, { encoding: "utf8", mode: 0o600 }).catch(
-      (err) => this.warnOnce(err),
-    );
+    const targetPath = this.filePath;
+    this.writeQueue = this.writeQueue
+      .then(async () => {
+        this.rotateIfNeeded();
+        await appendFile(targetPath, line, { encoding: "utf8", mode: 0o600 });
+      })
+      .catch((err) => this.warnOnce(err));
+  }
+
+  /** Wait for queued audit writes to flush (primarily for tests & clean shutdown). */
+  async flush(): Promise<void> {
+    await this.writeQueue;
   }
 
   private warnOnce(err: unknown): void {

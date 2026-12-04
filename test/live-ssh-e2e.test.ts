@@ -43,6 +43,8 @@ interface TestSshServerHandle {
   port: number;
   hostPubKeyLine: string;
   activeConnections: Set<Connection>;
+  /** Drop the next incoming SSH session request BEFORE opening the channel (simulates half-open NAT timeout). */
+  dropNextSessionPreFlight: () => void;
   close: () => Promise<void>;
 }
 
@@ -205,6 +207,7 @@ async function startTestSshServer(options: {
 }): Promise<TestSshServerHandle> {
   const keyPair = utils.generateKeyPairSync("ed25519");
   const activeConnections = new Set<Connection>();
+  let failNextSessionPreFlight = false;
 
   const server = new SshServer(
     { hostKeys: [keyPair.private] },
@@ -252,7 +255,13 @@ async function startTestSshServer(options: {
           });
         }
 
-        client.on("session", (accept) => {
+        client.on("session", (accept, reject) => {
+          if (failNextSessionPreFlight) {
+            failNextSessionPreFlight = false;
+            reject();
+            client.end();
+            return;
+          }
           const session = accept();
           session.on("sftp", (acceptSftp, rejectSftp) => {
             if (options.enableSftp === false) {
@@ -327,6 +336,9 @@ async function startTestSshServer(options: {
     port,
     hostPubKeyLine,
     activeConnections,
+    dropNextSessionPreFlight: () => {
+      failNextSessionPreFlight = true;
+    },
     close: async () => {
       for (const conn of activeConnections) {
         try {
@@ -907,7 +919,35 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     expect(killed.cleanedUp).toBe(true);
   }, 30_000);
 
-  it("reports TRANSPORT_LOST_IN_FLIGHT if connection drops mid-command and writes redacted audit logs", async () => {
+  it("auto-reconnects once transparently on pre-flight stale socket drop and records degraded audit entry", async () => {
+    // Ensure main-box has an active pooled connection first
+    const warm = await mcpClient.callTool({
+      name: "ssh_exec",
+      arguments: { target: "main-box", cwd: remoteSandbox, command: "Write-Output WARM_OK" },
+    });
+    expect(warm.isError, getText(warm as never)).not.toBe(true);
+
+    // Simulate half-open NAT timeout: next session open is rejected + socket closed before channel starts
+    mainServer.dropNextSessionPreFlight();
+
+    const recovered = await mcpClient.callTool({
+      name: "ssh_exec",
+      arguments: { target: "main-box", cwd: remoteSandbox, command: "Write-Output PREFLIGHT_RECOVERED" },
+    });
+    expect(recovered.isError, getText(recovered as never)).not.toBe(true);
+    expect(getText(recovered as never)).toContain("PREFLIGHT_RECOVERED");
+
+    // Verify pool kept the refreshed connection (no orphaned duplicate) and audit logged degraded=true
+    await mcpCtx.audit.flush();
+    const lines = readFileSync(auditPath, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const preflightEntry = [...lines].reverse().find(
+      (r) => r.tool === "ssh_exec" && r.degraded === true && Array.isArray(r.warnings),
+    );
+    expect(preflightEntry).toBeDefined();
+    expect(preflightEntry.warnings.some((w: string) => /Auto-reconnected/i.test(w))).toBe(true);
+  }, 25_000);
+
+  it("reports TRANSPORT_LOST_IN_FLIGHT if connection drops mid-command and writes redacted structured audit logs", async () => {
     // Start a long command and sever server TCP socket while in flight
     const inflightPromise = mcpClient.callTool({
       name: "ssh_exec",
@@ -926,7 +966,8 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
 
     const res = await inflightPromise;
     expect(res.isError).toBe(true);
-    expect(getText(res as never)).toContain("TRANSPORT_LOST_IN_FLIGHT");
+    expect(getText(res as never)).toContain("[TRANSPORT_LOST_IN_FLIGHT]");
+    expect(getText(res as never)).toMatch(/ref: req-[a-f0-9]{6}/);
 
     // Next call cleanly re-establishes a new pooled connection
     const recover = await mcpClient.callTool({
@@ -940,11 +981,15 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     expect(recover.isError).not.toBe(true);
     expect(getText(recover as never)).toContain("RECOVERED_OK");
 
-    // Verify audit log recorded entries and NEVER leaked the password
-    await new Promise((r) => setTimeout(r, 200));
+    // Verify audit log recorded structured metadata and NEVER leaked the password
+    await mcpCtx.audit.flush();
     const auditContent = readFileSync(auditPath, "utf8");
-    expect(auditContent).toContain('"tool":"ssh_upload"');
-    expect(auditContent).toContain('"tool":"ssh_exec"');
     expect(auditContent).not.toContain(secretPassword);
+    const records = auditContent.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    expect(records.every((r) => typeof r.reqId === "string" && r.reqId.startsWith("req-"))).toBe(true);
+    expect(records.some((r) => r.errorCategory === "TRANSPORT_LOST_IN_FLIGHT")).toBe(true);
+    expect(records.some((r) => r.errorCategory === "POLICY_BLOCKED")).toBe(true);
+    expect(records.some((r) => r.errorCategory === "CONFLICT")).toBe(true);
+    expect(records.some((r) => r.tool === "ssh_upload" && r.degraded === true)).toBe(true);
   }, 25_000);
 });

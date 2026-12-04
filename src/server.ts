@@ -4,14 +4,39 @@ import { z } from "zod";
 import { AuditLogger } from "./audit/logger.js";
 import { listSshConfigAliases } from "./config/ssh-config.js";
 import { resolveExplicitRemotePath } from "./config/target.js";
+import {
+  classifyError,
+  formatToolError,
+  generateRequestId,
+  MCP_REPO_PATH,
+} from "./errors.js";
 import { BackgroundJobManager } from "./ops/background.js";
 import { editRemoteFile, readRemoteFile, writeRemoteFile } from "./ops/file-ops.js";
 import { downloadFromRemote, uploadToRemote } from "./ops/transfer.js";
-import { ConnectionPool, type ConnectionPoolOptions } from "./transport/pool.js";
-import { InFlightTransportError } from "./transport/types.js";
+import {
+  ConnectionPool,
+  type ConnectionPoolOptions,
+  type PooledConnection,
+} from "./transport/pool.js";
 
 export const SERVER_NAME = "ssh-remote-mcp";
 export const SERVER_VERSION = "0.1.0";
+
+export const MCP_INSTRUCTIONS = [
+  "ssh-remote-mcp: Multi-host SSH MCP server for production Linux/Unix and Windows servers.",
+  "",
+  "Usage rules:",
+  "- No ssh_connect required first: call ssh_read/ssh_edit/ssh_exec/ssh_upload/ssh_download directly with explicit `target` (connections are pooled and reused lazily).",
+  "- All remote paths MUST be explicit absolute paths (/etc/..., C:\\...) or home-relative ~/... paths.",
+  "- ssh_exec and ssh_bg_start require explicit `cwd` (use '~' for system-wide commands like systemctl/df). Execution aborts if cwd does not exist.",
+  "- ssh_write, ssh_upload, and ssh_download default to overwrite=false; set overwrite=true explicitly only when intentionally replacing an existing file.",
+  "- Before editing production configs with ssh_edit, read with ssh_read first and pass `expected_sha256` (use `dry_run: true` for high-risk changes).",
+  "- On [TRANSPORT_LOST_IN_FLIGHT], NEVER blindly retry non-idempotent commands or writes; inspect remote state first.",
+  "",
+  "Tool bug reporting (IMPORTANT):",
+  `- If any tool returns [MCP_INTERNAL_ERROR], explicitly report the tool name, ref ID (req-xxxxxx), sanitized arguments, and error text to the user at the end of your reply (repo: ${MCP_REPO_PATH}).`,
+  "- If a dedicated tool (ssh_read, ssh_write, ssh_edit, ssh_ls, ssh_find, ssh_grep, ssh_upload, ssh_download, ssh_bg_*) behaves unexpectedly or returns suspicious output and you fall back to ssh_exec as a workaround, DO NOT stay silent: append a brief 'SSH MCP Feedback' note at the end of your reply explaining what failed and how you worked around it.",
+].join("\n");
 
 export interface SshMcpServerContext {
   server: McpServer;
@@ -19,6 +44,15 @@ export interface SshMcpServerContext {
   bgManager: BackgroundJobManager;
   audit: AuditLogger;
   dispose: () => Promise<void>;
+}
+
+interface ToolAuditContext {
+  platform?: "unix" | "windows";
+  transport?: "ssh2" | "openssh";
+  degraded: boolean;
+  warnings: string[];
+  summary: Record<string, unknown>;
+  conn?: PooledConnection;
 }
 
 const TARGET_DESC =
@@ -49,6 +83,16 @@ function okText(text: string): CallToolResult {
   };
 }
 
+function attachConnection(ctx: ToolAuditContext, conn: PooledConnection): void {
+  ctx.conn = conn;
+  ctx.platform = conn.environment.platform;
+  ctx.transport = conn.client.transport;
+  if (conn.client.fallbackReason) {
+    ctx.degraded = true;
+    ctx.warnings.push(`Transport fallback (${conn.client.transport}): ${conn.client.fallbackReason}`);
+  }
+}
+
 export function createSshMcpServer(
   options: {
     pool?: ConnectionPool;
@@ -65,46 +109,82 @@ export function createSshMcpServer(
       (text) => pool.policyStore.redact(text),
     );
 
-  const server = new McpServer({
-    name: SERVER_NAME,
-    version: SERVER_VERSION,
-  });
+  const server = new McpServer(
+    {
+      name: SERVER_NAME,
+      version: SERVER_VERSION,
+    },
+    {
+      instructions: MCP_INSTRUCTIONS,
+    },
+  );
 
   async function runTool(
     toolName: string,
     target: string | undefined,
-    summary: Record<string, unknown>,
-    fn: () => Promise<CallToolResult>,
+    initialSummary: Record<string, unknown>,
+    fn: (ctx: ToolAuditContext) => Promise<CallToolResult>,
   ): Promise<CallToolResult> {
+    const reqId = generateRequestId();
     const started = Date.now();
+    const ctx: ToolAuditContext = {
+      degraded: false,
+      warnings: [],
+      summary: { ...initialSummary },
+    };
+
+    const collectTransientWarnings = () => {
+      const drained = ctx.conn?.client.drainTransientWarnings?.() ?? [];
+      if (drained.length > 0) {
+        ctx.degraded = true;
+        ctx.warnings.push(...drained);
+      }
+    };
+
     try {
-      const result = await fn();
+      const result = await fn(ctx);
+      collectTransientWarnings();
       audit.log({
+        reqId,
         tool: toolName,
         target,
+        platform: ctx.platform,
+        transport: ctx.transport,
         ok: true,
         durationMs: Date.now() - started,
-        summary,
+        degraded: ctx.degraded,
+        warnings: ctx.warnings,
+        summary: ctx.summary,
       });
       return result;
     } catch (error) {
+      collectTransientWarnings();
       const rawMessage = error instanceof Error ? error.message : String(error);
       const safeMessage = pool.policyStore.redact(rawMessage);
-      const prefix =
-        error instanceof InFlightTransportError
-          ? `[${error.code}] `
-          : "";
+      const category = classifyError(error);
+      const formatted = formatToolError({
+        tool: toolName,
+        reqId,
+        category,
+        message: safeMessage,
+      });
       audit.log({
+        reqId,
         tool: toolName,
         target,
+        platform: ctx.platform,
+        transport: ctx.transport,
         ok: false,
         durationMs: Date.now() - started,
-        summary,
-        error: `${prefix}${safeMessage}`,
+        degraded: ctx.degraded,
+        warnings: ctx.warnings,
+        summary: ctx.summary,
+        errorCategory: category,
+        error: safeMessage,
       });
       return {
         isError: true,
-        content: [{ type: "text", text: `${prefix}${safeMessage}` }],
+        content: [{ type: "text", text: formatted }],
       };
     }
   }
@@ -183,7 +263,7 @@ export function createSshMcpServer(
         "ssh_connect",
         args.target,
         { transport: args.transport, shell: args.shell, reconnect: args.reconnect },
-        async () => {
+        async (ctx) => {
           const t0 = Date.now();
           const conn = await pool.acquire({
             target: args.target,
@@ -192,7 +272,10 @@ export function createSshMcpServer(
             sshConfig: args.ssh_config,
             forceReconnect: args.reconnect,
           });
-          // Live reachability probe on already-pooled connection when not forcing reconnect
+          attachConnection(ctx, conn);
+          if (conn.warnings.length > 0) {
+            ctx.warnings.push(...conn.warnings);
+          }
           if (!args.reconnect) {
             await conn.adapter.stat(conn.environment.home);
           }
@@ -288,8 +371,9 @@ export function createSshMcpServer(
         "ssh_read",
         args.target,
         { path: args.path, start_line: args.start_line, end_line: args.end_line },
-        async () => {
+        async (ctx) => {
           const conn = await pool.acquire({ target: args.target });
+          attachConnection(ctx, conn);
           const res = await readRemoteFile(
             conn,
             {
@@ -354,8 +438,10 @@ export function createSshMcpServer(
         "ssh_write",
         args.target,
         { path: args.path, overwrite: args.overwrite, bytes: Buffer.byteLength(args.content, "utf8") },
-        async () => {
+        async (ctx) => {
+          const parsedMode = parseOctalMode(args.mode);
           const conn = await pool.acquire({ target: args.target });
+          attachConnection(ctx, conn);
           const res = await writeRemoteFile(
             pool,
             conn,
@@ -364,7 +450,7 @@ export function createSshMcpServer(
               content: args.content,
               overwrite: args.overwrite,
               createDirs: args.create_dirs,
-              mode: parseOctalMode(args.mode),
+              mode: parsedMode,
               eol: args.eol,
             },
             extra.signal,
@@ -420,8 +506,9 @@ export function createSshMcpServer(
         "ssh_edit",
         args.target,
         { path: args.path, editCount: args.edits.length, dry_run: args.dry_run },
-        async () => {
+        async (ctx) => {
           const conn = await pool.acquire({ target: args.target });
+          attachConnection(ctx, conn);
           const res = await editRemoteFile(
             pool,
             conn,
@@ -478,8 +565,9 @@ export function createSshMcpServer(
       },
     },
     async (args, extra) =>
-      runTool("ssh_ls", args.target, { path: args.path }, async () => {
+      runTool("ssh_ls", args.target, { path: args.path }, async (ctx) => {
         const conn = await pool.acquire({ target: args.target });
+        attachConnection(ctx, conn);
         const remotePath = resolveExplicitRemotePath(
           conn.environment.platform,
           args.path,
@@ -535,8 +623,9 @@ export function createSshMcpServer(
         "ssh_find",
         args.target,
         { path: args.path, pattern: args.pattern },
-        async () => {
+        async (ctx) => {
           const conn = await pool.acquire({ target: args.target });
+          attachConnection(ctx, conn);
           const remotePath = resolveExplicitRemotePath(
             conn.environment.platform,
             args.path,
@@ -606,8 +695,9 @@ export function createSshMcpServer(
         "ssh_grep",
         args.target,
         { path: args.path, pattern: args.pattern, glob: args.glob },
-        async () => {
+        async (ctx) => {
           const conn = await pool.acquire({ target: args.target });
+          attachConnection(ctx, conn);
           const remotePath = resolveExplicitRemotePath(
             conn.environment.platform,
             args.path,
@@ -679,8 +769,9 @@ export function createSshMcpServer(
         "ssh_exec",
         args.target,
         { cwd: args.cwd, command: args.command, timeout_seconds: args.timeout_seconds },
-        async () => {
+        async (ctx) => {
           const conn = await pool.acquire({ target: args.target });
+          attachConnection(ctx, conn);
           pool.assertWritable(conn, "ssh_exec");
           const cwd = resolveExplicitRemotePath(
             conn.environment.platform,
@@ -694,6 +785,7 @@ export function createSshMcpServer(
             shellOverride: args.shell,
             signal: extra.signal,
           });
+          ctx.summary.exitCode = result.exitCode;
           const parts = [
             `Target: ${conn.parsed.raw} (${conn.environment.platform}/${args.shell ?? conn.environment.shell})`,
             `Cwd: ${cwd}`,
@@ -767,8 +859,9 @@ export function createSshMcpServer(
           recursive: args.recursive,
           overwrite: args.overwrite,
         },
-        async () => {
+        async (ctx) => {
           const conn = await pool.acquire({ target: args.target });
+          attachConnection(ctx, conn);
           const res = await uploadToRemote(
             pool,
             conn,
@@ -783,6 +876,13 @@ export function createSshMcpServer(
             },
             extra.signal,
           );
+          ctx.summary.transferTransport = res.transport;
+          ctx.summary.filesTransferred = res.filesTransferred;
+          ctx.summary.bytesTransferred = res.bytesTransferred;
+          if (res.warnings.length > 0) {
+            ctx.degraded = true;
+            ctx.warnings.push(...res.warnings);
+          }
           return okJson(res);
         },
       ),
@@ -836,8 +936,9 @@ export function createSshMcpServer(
           recursive: args.recursive,
           overwrite: args.overwrite,
         },
-        async () => {
+        async (ctx) => {
           const conn = await pool.acquire({ target: args.target });
+          attachConnection(ctx, conn);
           const res = await downloadFromRemote(
             conn,
             {
@@ -850,6 +951,13 @@ export function createSshMcpServer(
             },
             extra.signal,
           );
+          ctx.summary.transferTransport = res.transport;
+          ctx.summary.filesTransferred = res.filesTransferred;
+          ctx.summary.bytesTransferred = res.bytesTransferred;
+          if (res.warnings.length > 0) {
+            ctx.degraded = true;
+            ctx.warnings.push(...res.warnings);
+          }
           return okJson(res);
         },
       ),
@@ -884,7 +992,7 @@ export function createSshMcpServer(
         "ssh_bg_start",
         args.target,
         { cwd: args.cwd, command: args.command, label: args.label },
-        async () => {
+        async (ctx) => {
           const job = await bgManager.start(pool, {
             target: args.target,
             cwd: args.cwd,
@@ -892,6 +1000,8 @@ export function createSshMcpServer(
             shell: args.shell,
             label: args.label,
           });
+          ctx.platform = job.platform;
+          ctx.summary.jobId = job.jobId;
           return okJson(job);
         },
       ),
@@ -948,7 +1058,7 @@ export function createSshMcpServer(
         "ssh_bg_status",
         args.target,
         { job_id: args.job_id, byte_offset: args.byte_offset },
-        async () => {
+        async (ctx) => {
           if (!args.job_id) {
             return okJson({
               jobs: bgManager.listRecords(args.target),
@@ -959,6 +1069,7 @@ export function createSshMcpServer(
             byteOffset: args.byte_offset,
             maxBytes: args.max_bytes,
           });
+          ctx.platform = st.platform;
           return okJson(st);
         },
       ),
@@ -1008,6 +1119,7 @@ export function createSshMcpServer(
 
   const dispose = async () => {
     await pool.dispose();
+    await audit.flush().catch(() => {});
     await server.close().catch(() => {});
   };
 

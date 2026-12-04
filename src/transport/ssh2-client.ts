@@ -60,6 +60,13 @@ interface ChannelWaiter {
   onAbort?: () => void;
 }
 
+class PreFlightStaleConnectionError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "PreFlightStaleConnectionError";
+  }
+}
+
 export class Ssh2Client implements SshRemoteClient {
   readonly options: Readonly<SshClientOptions>;
   readonly transport = "ssh2" as const;
@@ -82,6 +89,9 @@ export class Ssh2Client implements SshRemoteClient {
   private connectPromise?: Promise<RawSsh2Client>;
   private activeChannels = 0;
   private warningList: string[] = [];
+  private transientWarnings: string[] = [];
+  private preFlightRetrying = false;
+  private pendingPreFlightOpens = 0;
   private resolvedMeta?: { hostLabel: string; host: string; port: number; username: string };
   private disposed = false;
 
@@ -123,6 +133,11 @@ export class Ssh2Client implements SshRemoteClient {
   onDisconnect(listener: SshDisconnectListener): () => void {
     this.disconnectListeners.add(listener);
     return () => this.disconnectListeners.delete(listener);
+  }
+
+  drainTransientWarnings(): string[] {
+    if (this.transientWarnings.length === 0) return [];
+    return this.transientWarnings.splice(0);
   }
 
   private notifyDisconnect(error: Error): void {
@@ -197,7 +212,12 @@ export class Ssh2Client implements SshRemoteClient {
         if (established) this.invalidateConnection(client);
         if (!ready) {
           rejectSetup(new Error("connection closed before authentication completed"));
-        } else if (established && !this.disposed) {
+        } else if (
+          established
+          && !this.disposed
+          && !this.preFlightRetrying
+          && this.pendingPreFlightOpens === 0
+        ) {
           this.notifyDisconnect(
             new Ssh2ConnectionError(`ssh2 connection to ${endpoint.hostLabel} closed`),
           );
@@ -395,10 +415,45 @@ export class Ssh2Client implements SshRemoteClient {
     fn: (sftp: SFTPWrapper) => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> {
+    try {
+      return await this.withSftpOnce(fn, signal, true);
+    } catch (error) {
+      if (
+        error instanceof PreFlightStaleConnectionError
+        && !this.disposed
+        && !signal?.aborted
+      ) {
+        this.transientWarnings.push(
+          `Auto-reconnected after stale SSH connection closed before SFTP channel opened (${error.message})`,
+        );
+        this.preFlightRetrying = true;
+        try {
+          return await this.withSftpOnce(fn, signal, false);
+        } catch (retryError) {
+          if (!this.isConnected() && !this.disposed) {
+            this.notifyDisconnect(
+              retryError instanceof Error ? retryError : new Error(String(retryError)),
+            );
+          }
+          throw retryError;
+        } finally {
+          this.preFlightRetrying = false;
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async withSftpOnce<T>(
+    fn: (sftp: SFTPWrapper) => Promise<T>,
+    signal: AbortSignal | undefined,
+    allowStaleRetry: boolean,
+  ): Promise<T> {
     if (this.disposed) throw new Error("SSH client is closed");
     if (signal?.aborted) throw new Error("aborted");
 
     const release = await this.acquireChannel(signal);
+    const hadExistingConnection = this.connection !== undefined;
     let connection: RawSsh2Client;
     try {
       connection = await this.ensureConnection();
@@ -408,18 +463,34 @@ export class Ssh2Client implements SshRemoteClient {
     }
 
     let sftp: SFTPWrapper;
+    const trackPreFlight = allowStaleRetry && hadExistingConnection;
+    if (trackPreFlight) this.pendingPreFlightOpens++;
+    let preFlightDone = false;
+    const finishPreFlight = () => {
+      if (trackPreFlight && !preFlightDone) {
+        preFlightDone = true;
+        this.pendingPreFlightOpens = Math.max(0, this.pendingPreFlightOpens - 1);
+      }
+    };
     try {
       sftp = await new Promise<SFTPWrapper>((resolvePromise, reject) => {
         let settled = false;
         const onClose = () => {
           if (settled) return;
           settled = true;
+          finishPreFlight();
+          if (allowStaleRetry && hadExistingConnection) {
+            this.invalidateConnection(connection);
+            reject(new PreFlightStaleConnectionError("connection closed before SFTP session opened"));
+            return;
+          }
           reject(new Ssh2ConnectionError("ssh2 connection closed before SFTP session opened"));
         };
         connection.once("close", onClose);
         try {
           connection.sftp((err, wrapper) => {
             connection.removeListener("close", onClose);
+            finishPreFlight();
             if (settled) {
               try {
                 wrapper?.end();
@@ -428,9 +499,19 @@ export class Ssh2Client implements SshRemoteClient {
             }
             settled = true;
             if (err || !wrapper) {
+              const errMsg = err ? err.message : "no SFTP wrapper";
+              if (
+                allowStaleRetry
+                && hadExistingConnection
+                && /not connected|closed|socket/i.test(errMsg)
+              ) {
+                this.invalidateConnection(connection);
+                reject(new PreFlightStaleConnectionError(errMsg, { cause: err }));
+                return;
+              }
               reject(
                 new SftpUnavailableError(
-                  `SFTP subsystem unavailable: ${err ? err.message : "no SFTP wrapper"}`,
+                  `SFTP subsystem unavailable: ${errMsg}`,
                   { cause: err },
                 ),
               );
@@ -440,11 +521,19 @@ export class Ssh2Client implements SshRemoteClient {
           });
         } catch (err) {
           connection.removeListener("close", onClose);
+          finishPreFlight();
           settled = true;
-          reject(new SftpUnavailableError(`SFTP failed to start: ${errorText(err)}`, { cause: err }));
+          const msg = errorText(err);
+          if (allowStaleRetry && hadExistingConnection && /not connected|closed/i.test(msg)) {
+            this.invalidateConnection(connection);
+            reject(new PreFlightStaleConnectionError(msg, { cause: err }));
+            return;
+          }
+          reject(new SftpUnavailableError(`SFTP failed to start: ${msg}`, { cause: err }));
         }
       });
     } catch (error) {
+      finishPreFlight();
       release();
       throw error;
     }
@@ -460,6 +549,40 @@ export class Ssh2Client implements SshRemoteClient {
   }
 
   async run(command: string, options: SshRunOptions = {}): Promise<SshRunResult> {
+    try {
+      return await this.runOnce(command, options, true);
+    } catch (error) {
+      if (
+        error instanceof PreFlightStaleConnectionError
+        && !this.disposed
+        && !options.signal?.aborted
+      ) {
+        this.transientWarnings.push(
+          `Auto-reconnected after stale SSH connection closed before command dispatch (${error.message})`,
+        );
+        this.preFlightRetrying = true;
+        try {
+          return await this.runOnce(command, options, false);
+        } catch (retryError) {
+          if (!this.isConnected() && !this.disposed) {
+            this.notifyDisconnect(
+              retryError instanceof Error ? retryError : new Error(String(retryError)),
+            );
+          }
+          throw retryError;
+        } finally {
+          this.preFlightRetrying = false;
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async runOnce(
+    command: string,
+    options: SshRunOptions,
+    allowStaleRetry: boolean,
+  ): Promise<SshRunResult> {
     if (this.disposed) throw new Error("SSH client is closed");
     if (options.signal?.aborted) throw new Error("aborted");
     if (
@@ -475,6 +598,7 @@ export class Ssh2Client implements SshRemoteClient {
     const maxOutputBytes = options.maxOutputBytes;
 
     const release = await this.acquireChannel(options.signal);
+    const hadExistingConnection = this.connection !== undefined;
     let connection: RawSsh2Client;
     try {
       connection = await this.ensureConnection();
@@ -486,6 +610,16 @@ export class Ssh2Client implements SshRemoteClient {
       release();
       throw new Error("aborted");
     }
+
+    const trackPreFlight = allowStaleRetry && hadExistingConnection;
+    let preFlightDone = false;
+    const finishPreFlight = () => {
+      if (trackPreFlight && !preFlightDone) {
+        preFlightDone = true;
+        this.pendingPreFlightOpens = Math.max(0, this.pendingPreFlightOpens - 1);
+      }
+    };
+    if (trackPreFlight) this.pendingPreFlightOpens++;
 
     return new Promise<SshRunResult>((resolvePromise, reject) => {
       const stdout: Buffer[] = [];
@@ -568,6 +702,7 @@ export class Ssh2Client implements SshRemoteClient {
       };
 
       const cleanup = () => {
+        finishPreFlight();
         if (timeoutHandle) clearTimeout(timeoutHandle);
         if (forceCloseHandle) clearTimeout(forceCloseHandle);
         if (completionHandle) clearTimeout(completionHandle);
@@ -683,6 +818,14 @@ export class Ssh2Client implements SshRemoteClient {
           );
           return;
         }
+        if (allowStaleRetry && hadExistingConnection) {
+          this.preFlightRetrying = true;
+          this.invalidateConnection(connection);
+          finishReject(
+            new PreFlightStaleConnectionError("connection closed before command channel opened"),
+          );
+          return;
+        }
         finishReject(new Ssh2ConnectionError("ssh2 connection closed before command started"));
       };
 
@@ -698,7 +841,20 @@ export class Ssh2Client implements SshRemoteClient {
 
       try {
         connection.exec(command, (error, channel) => {
+          finishPreFlight();
           if (error) {
+            if (
+              allowStaleRetry
+              && hadExistingConnection
+              && !terminationRequested
+              && !options.signal?.aborted
+              && !timedOut
+            ) {
+              this.preFlightRetrying = true;
+              this.invalidateConnection(connection);
+              finishReject(new PreFlightStaleConnectionError(error.message, { cause: error }));
+              return;
+            }
             finishReject(
               new Ssh2ConnectionError(`Could not open an ssh2 command channel: ${error.message}`, {
                 cause: error,
@@ -742,8 +898,23 @@ export class Ssh2Client implements SshRemoteClient {
           }
         });
       } catch (error) {
+        finishPreFlight();
+        const msg = errorText(error);
+        if (
+          allowStaleRetry
+          && hadExistingConnection
+          && !terminationRequested
+          && !options.signal?.aborted
+          && !timedOut
+          && /not connected|closed|socket/i.test(msg)
+        ) {
+          this.preFlightRetrying = true;
+          this.invalidateConnection(connection);
+          finishReject(new PreFlightStaleConnectionError(msg, { cause: error }));
+          return;
+        }
         finishReject(
-          new Ssh2ConnectionError(`Could not execute an ssh2 command: ${errorText(error)}`, {
+          new Ssh2ConnectionError(`Could not execute an ssh2 command: ${msg}`, {
             cause: error,
           }),
         );

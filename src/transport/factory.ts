@@ -179,6 +179,10 @@ class AutoFallbackSshClient implements SshRemoteClient {
     return this.delegate.onDisconnect?.(listener) ?? (() => {});
   }
 
+  drainTransientWarnings(): string[] {
+    return this.delegate.drainTransientWarnings?.() ?? [];
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;

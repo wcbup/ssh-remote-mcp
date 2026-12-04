@@ -207,7 +207,7 @@ export class ConnectionPool {
 
       // Evict from pool automatically when a persistent transport unexpectedly closes.
       client.onDisconnect?.(() => {
-        if (this.entries.get(key) === entry) {
+        if (this.entries.get(key) === entry && !entry.client.isConnected()) {
           this.entries.delete(key);
         }
       });
