@@ -66,21 +66,28 @@ descendants_of() {
       }
     }'
 }
+still_alive() {
+  if [ "$mode" = group ]; then
+    kill -0 -- "-$target" 2>/dev/null && return 0
+  fi
+  kill -0 "$root" 2>/dev/null && return 0
+  [ -n "$(descendants_of "$root")" ] && return 0
+  return 1
+}
 send_sig() {
   sig="$1"
-  ok=1
+  descs=$(descendants_of "$root")
   if [ "$mode" = group ]; then
-    kill -s "$sig" -- "-$target" 2>/dev/null && ok=0 || :
+    kill -s "$sig" -- "-$target" 2>/dev/null || :
   fi
-  if [ "$ok" -ne 0 ]; then
-    descs=$(descendants_of "$root")
-    [ -n "$descs" ] && kill -s "$sig" $descs 2>/dev/null || :
-    kill -s "$sig" "$root" 2>/dev/null || :
+  if [ -n "$descs" ]; then
+    kill -s "$sig" $descs 2>/dev/null || :
   fi
+  kill -s "$sig" "$root" 2>/dev/null || :
 }
 send_sig TERM
 sleep 0.3
-if kill -0 "$root" 2>/dev/null; then
+if still_alive; then
   send_sig KILL
 fi
 cleanup
@@ -640,13 +647,18 @@ exit 0
       'mkdir -m 700 "$control_dir" 2>/dev/null || true',
       "trap 'cleanup' EXIT",
       'pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d \'[:space:]\')',
-      'case "$pgid" in ""|*[!0-9]*) mode=tree; target=$$ ;; *) mode=group; target=$pgid ;; esac',
+      // Only use process-group signaling when this supervisor owns its own dedicated PGID
+      // (established by setsid). Never send -PGID to a shared sshd process group.
+      'if [ "$pgid" = "$$" ]; then mode=group; target=$pgid; else mode=tree; target=$$; fi',
       'printf \'%s %s %s\\n\' "$mode" "$target" "$$" > "$state.tmp" 2>/dev/null && mv -f "$state.tmp" "$state" 2>/dev/null || true',
       'sh -c "$1"',
       "status=$?",
       'exit "$status"',
     ].join("\n");
-    const wrappedCommand = `sh -c ${shellQuote(supervisor)} sh ${shellQuote(innerCommand)}`;
+    const wrappedCommand =
+      `if setsid -w true >/dev/null 2>&1; then `
+      + `exec setsid -w sh -c ${shellQuote(supervisor)} sh ${shellQuote(innerCommand)}; `
+      + `else exec sh -c ${shellQuote(supervisor)} sh ${shellQuote(innerCommand)}; fi`;
 
     const transportController = new AbortController();
     let stopReason: "aborted" | "timeout" | undefined;

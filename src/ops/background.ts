@@ -98,7 +98,7 @@ shell_bin=$3
 cmd=$4
 cd -- "$cwd" || { printf 'Failed to cd to %s\n' "$cwd" >> "$dir/output.log"; printf '66\n' > "$dir/exit_code"; exit 66; }
 pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d '[:space:]')
-case "$pgid" in ''|*[!0-9]*) mode=tree; target=$$ ;; *) mode=group; target=$pgid ;; esac
+if [ "$pgid" = "$$" ]; then mode=group; target=$pgid; else mode=tree; target=$$; fi
 printf '%s %s %s\n' "$mode" "$target" "$$" > "$dir/state.tmp" && mv -f "$dir/state.tmp" "$dir/state"
 "$shell_bin" -c "$cmd" >> "$dir/output.log" 2>&1
 rc=$?

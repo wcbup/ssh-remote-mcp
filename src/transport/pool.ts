@@ -59,6 +59,10 @@ export class ConnectionPool {
   readonly policyStore: PolicyStore;
   private readonly entries = new Map<string, PooledConnection>();
   private readonly connecting = new Map<string, Promise<PooledConnection>>();
+  private readonly targetOverrides = new Map<
+    string,
+    { sshConfig?: string; transport?: TransportPreference; shell?: ShellPreference }
+  >();
   private readonly fileLocks = new Map<string, Promise<void>>();
   private readonly transportFactoryOptions: Omit<
     TransportFactoryOptions,
@@ -83,19 +87,10 @@ export class ConnectionPool {
     this.idleTimer.unref?.();
   }
 
-  private buildPoolKey(
-    parsed: ParsedSshTarget,
-    sshConfig: string | undefined,
-    transportPref: TransportPreference,
-    shellPref: ShellPreference,
-  ): string {
-    const dest = parsed.port !== undefined
+  private buildPoolKey(parsed: ParsedSshTarget): string {
+    return parsed.port !== undefined
       ? `${parsed.destination}:${parsed.port}`
       : parsed.destination;
-    const cfg = sshConfig ? `|cfg=${sshConfig}` : "";
-    const tr = transportPref !== "auto" ? `|tr=${transportPref}` : "";
-    const sh = shellPref !== "auto" ? `|sh=${shellPref}` : "";
-    return `${dest}${cfg}${tr}${sh}`;
   }
 
   async acquire(request: PoolConnectionRequest): Promise<PooledConnection> {
@@ -103,20 +98,42 @@ export class ConnectionPool {
     const parsed = parseSshTarget(request.target);
     this.policyStore.assertHostAllowed(parsed.raw, parsed.host);
 
+    const key = this.buildPoolKey(parsed);
+    const hasExplicitOverride =
+      request.transport !== undefined
+      || request.shell !== undefined
+      || request.sshConfig !== undefined;
+    if (hasExplicitOverride) {
+      this.targetOverrides.set(key, {
+        transport: request.transport,
+        shell: request.shell,
+        sshConfig: request.sshConfig,
+      });
+    }
+    const savedOverride = this.targetOverrides.get(key);
+
     const policy = this.policyStore.getHostPolicy({
       alias: parsed.raw,
       username: parsed.username ?? "",
       host: parsed.host,
       port: parsed.port ?? 22,
     });
-    const effectiveTransport = request.transport ?? policy.transport;
-    const effectiveShell = request.shell ?? policy.shell;
-    const effectiveSshConfig = request.sshConfig ?? policy.sshConfig;
+    const effectiveTransport = request.transport ?? savedOverride?.transport ?? policy.transport;
+    const effectiveShell = request.shell ?? savedOverride?.shell ?? policy.shell;
+    const effectiveSshConfig = request.sshConfig ?? savedOverride?.sshConfig ?? policy.sshConfig;
 
-    const key = this.buildPoolKey(parsed, effectiveSshConfig, effectiveTransport, effectiveShell);
-
-    if (request.forceReconnect) {
-      await this.disconnectByKey(key);
+    if (request.forceReconnect || hasExplicitOverride) {
+      const existing = this.entries.get(key);
+      if (
+        request.forceReconnect
+        || (existing && (
+          (request.sshConfig !== undefined && existing.client.options.configFile !== effectiveSshConfig)
+          || (request.transport !== undefined && request.transport !== "auto" && existing.client.transport !== request.transport)
+          || (request.shell !== undefined && request.shell !== "auto" && existing.environment.shell !== request.shell)
+        ))
+      ) {
+        await this.disconnectByKey(key);
+      }
     }
 
     const existing = this.entries.get(key);
@@ -259,12 +276,11 @@ export class ConnectionPool {
 
   async disconnectTarget(target: string): Promise<number> {
     const parsed = parseSshTarget(target);
-    const dest = parsed.port !== undefined
-      ? `${parsed.destination}:${parsed.port}`
-      : parsed.destination;
+    const dest = this.buildPoolKey(parsed);
+    this.targetOverrides.delete(dest);
     const matchingKeys: string[] = [];
     for (const [key, entry] of this.entries) {
-      if (key === dest || key.startsWith(`${dest}|`) || entry.parsed.raw === parsed.raw) {
+      if (key === dest || entry.parsed.raw === parsed.raw) {
         matchingKeys.push(key);
       }
     }
@@ -275,6 +291,7 @@ export class ConnectionPool {
   }
 
   async disconnectAll(): Promise<number> {
+    this.targetOverrides.clear();
     const keys = [...this.entries.keys()];
     await Promise.all(keys.map((key) => this.disconnectByKey(key)));
     return keys.length;

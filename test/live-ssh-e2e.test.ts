@@ -566,6 +566,22 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     });
     expect(untrusted.isError).toBe(true);
     expect(getText(untrusted as never)).toMatch(/known_hosts/);
+
+    // Verify ssh_connect with explicit ssh_config/transport override is reused by subsequent calls
+    const explicitConn = await mcpClient.callTool({
+      name: "ssh_connect",
+      arguments: { target: "main-box", ssh_config: sshConfigPath, transport: "ssh2" },
+    });
+    expect(explicitConn.isError, getText(explicitConn as never)).not.toBe(true);
+    const listRes = await mcpClient.callTool({
+      name: "ssh_hosts",
+      arguments: {},
+    });
+    const listData = JSON.parse(getText(listRes as never));
+    const mainConns = listData.activeConnections.filter(
+      (c: { target: string }) => c.target === "main-box",
+    );
+    expect(mainConns).toHaveLength(1);
   });
 
   it("performs atomic ssh_write (overwrite=false default), ssh_read, and optimistic-locked ssh_edit with dry_run", async () => {

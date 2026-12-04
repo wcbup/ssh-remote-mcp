@@ -79,7 +79,7 @@ export function classifyError(error: unknown): ErrorCategory {
   // Auth, host key verification, or local credential configuration
   if (
     (error instanceof Ssh2ConnectionError && error.isAuthFailure)
-    || /known_hosts|@revoked|@cert-authority|host key|authentication (?:failed|is unavailable)|all configured authentication methods failed|overly permissive permissions|Environment variable .* referenced by .* is not set|Failed to parse (?:hosts config|secrets file)/i.test(
+    || /known_hosts|@revoked|@cert-authority|host key|authentication (?:failed|is unavailable)|all configured authentication methods failed|overly permissive permissions|bad (?:owner or )?permissions|unprotected private key|Environment variable .* referenced by .* is not set|Failed to parse (?:hosts config|secrets file)/i.test(
       msg,
     )
   ) {

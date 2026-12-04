@@ -21,7 +21,7 @@ export interface SelectedRemote {
 }
 
 const SSH_AUTH_FAILURE =
-  /authentication (?:failed|failure)|all configured authentication methods failed|no supported authentication methods|unable to authenticate/i;
+  /authentication (?:failed|failure)|all configured authentication methods failed|no supported authentication methods|unable to authenticate|bad (?:owner or )?permissions|unprotected private key/i;
 const SSH_CONN_FAILURE =
   /connection (?:refused|reset|closed|timed out)|no route to host|network is unreachable|could not resolve hostname|name or service not known|host key verification failed|remote host identification has changed|kex_exchange_identification|ssh_exchange_identification|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENOTFOUND/i;
 
