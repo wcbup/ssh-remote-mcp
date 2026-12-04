@@ -197,6 +197,31 @@ You can also pass credentials purely via environment variables using the naming 
 
 ---
 
+## Audit Logging & Diagnostics
+
+Every MCP tool call is recorded locally in structured JSON Lines (`.jsonl`) format for operational auditing and troubleshooting.
+
+- **Default path**:
+  - **Linux / macOS**: `~/.config/ssh-remote-mcp/audit.jsonl` (created with `0600` permissions inside a `0700` directory)
+  - **Windows**: `%USERPROFILE%\.config\ssh-remote-mcp\audit.jsonl`
+- **Customize or disable**: Set `auditLogPath` in `hosts.json`, or pass `SSH_REMOTE_MCP_AUDIT_LOG=/custom/path.jsonl` (set `SSH_REMOTE_MCP_AUDIT_LOG=off` to disable logging).
+- **Automatic rotation**: When `audit.jsonl` reaches **10 MiB**, it automatically rotates to `audit.jsonl.1` (keeping 1 backup).
+- **Automatic redaction**: Configured passwords/passphrases and sensitive fields (`password`, `passphrase`, `secret`, `token`, `key`) are automatically replaced with `[REDACTED]`; long string values are truncated to prevent log bloat.
+
+Example entries:
+
+```json
+{"timestamp":"2026-12-04T06:12:03.412Z","reqId":"req-9a4f1c","tool":"ssh_upload","target":"prod-app","platform":"unix","transport":"ssh2","ok":true,"durationMs":482,"summary":{"local_path":"./release.tar.gz","remote_path":"/srv/app/release.tar.gz","recursive":false,"overwrite":true,"transferTransport":"sftp","filesTransferred":1,"bytesTransferred":1572864}}
+{"timestamp":"2026-12-04T06:15:18.905Z","reqId":"req-3b81e2","tool":"ssh_exec","target":"prod-app","platform":"unix","transport":"ssh2","ok":false,"durationMs":60012,"summary":{"cwd":"/srv/app","command":"./deploy.sh","timeout_seconds":60},"errorCategory":"REMOTE_ERROR","error":"timeout:60"}
+```
+
+### Troubleshooting with `reqId` & Debug Logs
+
+- Every tool error includes a correlation ID (`ref: req-xxxxxx`) and structured category (e.g. `[REMOTE_ERROR]`, `[TRANSPORT_LOST_IN_FLIGHT]`, `[MCP_INTERNAL_ERROR]`). Search for that `reqId` in `audit.jsonl` to inspect exact timing, transport, warnings (`degraded: true`), and sanitized arguments.
+- Set `SSH_REMOTE_MCP_DEBUG=1` in your MCP server `env` to also emit lifecycle logs to `stderr`.
+
+---
+
 ## Acknowledgments
 
 Special thanks to **[@99percentpeople](https://github.com/99percentpeople)** and **[@99percentpeople/pi-ssh-remote](https://github.com/99percentpeople/pi-extensions#ssh-remote)** (MIT License). Portions of this project's `ssh2` / OpenSSH dual-transport architecture, `ssh -G` config and `ProxyJump` resolution, strict `known_hosts` verification, and remote Unix/Windows shell adapter patterns were adapted from or inspired by `pi-ssh-remote`.
