@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 ssh-remote-mcp contributors
+Copyright (c) 2026 wcbup
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -21,7 +21,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ---
-Attribution Notice:
-Several SSH transport, OpenSSH config resolution, and remote Unix/Windows shell
-adapter patterns in this project are inspired by @99percentpeople/pi-ssh-remote
-(MIT License, https://github.com/99percentpeople/pi-extensions).
+Third-Party Attribution Notice:
+Portions of the SSH transport layer, OpenSSH config resolution, host-key
+verification, and remote Unix/Windows shell adapter patterns in this project
+were adapted from or inspired by @99percentpeople/pi-ssh-remote
+(Copyright (c) 99percentpeople, MIT License,
+https://github.com/99percentpeople/pi-extensions#ssh-remote).

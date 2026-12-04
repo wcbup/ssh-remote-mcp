@@ -20,16 +20,33 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "start": "node ./dist/index.js"
+    "start": "node ./dist/index.js",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "author": "wcbup",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wcbup/ssh-remote-mcp.git"
+  },
+  "homepage": "https://github.com/wcbup/ssh-remote-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/wcbup/ssh-remote-mcp/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "keywords": [
     "mcp",
+    "mcp-server",
     "model-context-protocol",
     "ssh",
     "sftp",
     "remote",
+    "devops",
     "coding-agent",
-    "antigravity"
+    "antigravity",
+    "claude-code",
+    "cursor"
   ],
   "license": "MIT",
   "dependencies": {

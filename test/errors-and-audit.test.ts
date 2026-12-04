@@ -67,7 +67,7 @@ describe("error classification and formatting", () => {
       message: "Could not parse frame",
     });
     expect(internalText).toContain("[MCP_INTERNAL_ERROR] (tool: ssh_edit, ref: req-abc123)");
-    expect(internalText).toContain("D:/Draft/RR/ssh-remote-mcp");
+    expect(internalText).toContain("https://github.com/wcbup/ssh-remote-mcp/issues");
     expect(internalText).toContain("report this error and ref req-abc123 to the user");
 
     const remoteText = formatToolError({

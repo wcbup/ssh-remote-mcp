@@ -8,7 +8,7 @@ import {
   classifyError,
   formatToolError,
   generateRequestId,
-  MCP_REPO_PATH,
+  MCP_REPO_URL,
 } from "./errors.js";
 import { BackgroundJobManager } from "./ops/background.js";
 import { editRemoteFile, readRemoteFile, writeRemoteFile } from "./ops/file-ops.js";
@@ -34,7 +34,7 @@ export const MCP_INSTRUCTIONS = [
   "- On [TRANSPORT_LOST_IN_FLIGHT], NEVER blindly retry non-idempotent commands or writes; inspect remote state first.",
   "",
   "Tool bug reporting (IMPORTANT):",
-  `- If any tool returns [MCP_INTERNAL_ERROR], explicitly report the tool name, ref ID (req-xxxxxx), sanitized arguments, and error text to the user at the end of your reply (repo: ${MCP_REPO_PATH}).`,
+  `- If any tool returns [MCP_INTERNAL_ERROR], explicitly report the tool name, ref ID (req-xxxxxx), sanitized arguments, and error text to the user at the end of your reply (issues: ${MCP_REPO_URL}/issues).`,
   "- If a dedicated tool (ssh_read, ssh_write, ssh_edit, ssh_ls, ssh_find, ssh_grep, ssh_upload, ssh_download, ssh_bg_*) behaves unexpectedly or returns suspicious output and you fall back to ssh_exec as a workaround, DO NOT stay silent: append a brief 'SSH MCP Feedback' note at the end of your reply explaining what failed and how you worked around it.",
 ].join("\n");
 

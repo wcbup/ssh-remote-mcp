@@ -10,6 +10,7 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -20,7 +21,7 @@ import {
 } from "node:fs";
 import { connect as netConnect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join, win32 } from "node:path";
+import { join, posix, win32 } from "node:path";
 import ssh2, { type Connection } from "ssh2";
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -33,7 +34,19 @@ import { createSshMcpServer, type SshMcpServerContext } from "../src/server.js";
 const { Server: SshServer, utils } = ssh2;
 const { STATUS_CODE, OPEN_MODE } = utils.sftp;
 
+const IS_WIN = process.platform === "win32";
+const EXPECTED_PLATFORM = IS_WIN ? "windows" : "unix";
+
+function echoCmd(text: string): string {
+  return IS_WIN ? `Write-Output '${text}'` : `printf '%s\\n' '${text}'`;
+}
+
+function sleepCmd(seconds: number): string {
+  return IS_WIN ? `Start-Sleep -Seconds ${seconds}` : `sleep ${seconds}`;
+}
+
 function fromSftpPath(p: string): string {
+  if (!IS_WIN) return posix.normalize(p);
   // Convert SFTP `/C:/foo/bar` back to Windows `C:\foo\bar`
   if (/^\/[A-Za-z]:\//.test(p)) {
     return win32.normalize(p.slice(1));
@@ -335,25 +348,32 @@ async function startTestSshServer(options: {
             const stream = acceptExec();
             const cmd = info.command;
 
-            // Simulate Windows OpenSSH default cmd.exe launcher (where `sh -c ...` fails
-            // cleanly with non-zero exit + empty stdout so auto-detect picks PowerShell!)
-            if (cmd.startsWith("sh -c ")) {
-              stream.exit(1);
-              stream.end();
-              return;
-            }
+            let child;
+            if (IS_WIN) {
+              // Simulate Windows OpenSSH default cmd.exe launcher (where `sh -c ...` fails
+              // cleanly with non-zero exit + empty stdout so auto-detect picks PowerShell!)
+              if (cmd.startsWith("sh -c ")) {
+                stream.exit(1);
+                stream.end();
+                return;
+              }
 
-            // Parse powershell.exe / pwsh.exe invocations cleanly without shell quoting issues
-            const psMatch = /^(pwsh\.exe|powershell\.exe)\s+(.*)$/i.exec(cmd.trim());
-            const child = psMatch
-              ? spawn(psMatch[1]!, psMatch[2]!.split(/\s+/), {
-                  stdio: ["pipe", "pipe", "pipe"],
-                  windowsHide: true,
-                })
-              : spawn("cmd.exe", ["/d", "/s", "/c", cmd], {
-                  stdio: ["pipe", "pipe", "pipe"],
-                  windowsHide: true,
-                });
+              // Parse powershell.exe / pwsh.exe invocations cleanly without shell quoting issues
+              const psMatch = /^(pwsh\.exe|powershell\.exe)\s+(.*)$/i.exec(cmd.trim());
+              child = psMatch
+                ? spawn(psMatch[1]!, psMatch[2]!.split(/\s+/), {
+                    stdio: ["pipe", "pipe", "pipe"],
+                    windowsHide: true,
+                  })
+                : spawn("cmd.exe", ["/d", "/s", "/c", cmd], {
+                    stdio: ["pipe", "pipe", "pipe"],
+                    windowsHide: true,
+                  });
+            } else {
+              child = spawn("/bin/sh", ["-c", cmd], {
+                stdio: ["pipe", "pipe", "pipe"],
+              });
+            }
 
             stream.pipe(child.stdin!);
             child.stdout!.pipe(stream, { end: false });
@@ -608,7 +628,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     expect(execTool.annotations?.destructiveHint).toBe(true);
   });
 
-  it("connects via ssh_connect, detects Windows PowerShell, and fails closed on unknown host keys", async () => {
+  it("connects via ssh_connect, detects remote shell, and fails closed on unknown host keys", async () => {
     const res = await mcpClient.callTool({
       name: "ssh_connect",
       arguments: { target: "main-box" },
@@ -616,8 +636,8 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     expect(res.isError, getText(res as never)).not.toBe(true);
     const data = JSON.parse(getText(res as never));
     expect(data.connected).toBe(true);
-    expect(data.platform).toBe("windows");
-    expect(["pwsh", "powershell"]).toContain(data.shell);
+    expect(data.platform).toBe(EXPECTED_PLATFORM);
+    expect(IS_WIN ? ["pwsh", "powershell"] : ["bash", "zsh", "sh"]).toContain(data.shell);
     expect(data.transport).toBe("ssh2");
     expect(data.reusesConnection).toBe(true);
 
@@ -764,11 +784,11 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
       arguments: {
         target: "main-box",
         cwd: join(remoteSandbox, "does-not-exist-dir"),
-        command: "Write-Output SHOULD_NOT_RUN",
+        command: echoCmd("SHOULD_NOT_RUN"),
       },
     });
     expect(badCwd.isError).not.toBe(true);
-    expect(getText(badCwd as never)).toContain("ExitCode: 1");
+    expect(getText(badCwd as never)).toContain(IS_WIN ? "ExitCode: 1" : "ExitCode: 66");
     expect(getText(badCwd as never)).not.toContain("SHOULD_NOT_RUN");
 
     // ssh_exec works with explicit cwd and "~"
@@ -777,12 +797,12 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
       arguments: {
         target: "main-box",
         cwd: subDir,
-        command: "(Get-Location).Path",
+        command: IS_WIN ? "(Get-Location).Path" : "pwd -P",
       },
     });
     expect(okExec.isError).not.toBe(true);
     expect(getText(okExec as never)).toContain("ExitCode: 0");
-    expect(getText(okExec as never).toLowerCase()).toContain(subDir.toLowerCase());
+    expect(getText(okExec as never).toLowerCase()).toContain(realpathSync(subDir).toLowerCase());
   });
 
   it("streams single files and recursive directories via SFTP and falls back to pipe when SFTP is unavailable", async () => {
@@ -986,7 +1006,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
       arguments: {
         target: "via-jump",
         cwd: remoteSandbox,
-        command: "Write-Output 'THROUGH_BASTION_OK'",
+        command: echoCmd("THROUGH_BASTION_OK"),
       },
     });
     expect(res.isError).not.toBe(true);
@@ -1011,9 +1031,9 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     for (const call of [
       { name: "ssh_write", arguments: { target: "main-ro", path: join(remoteSandbox, "x.txt"), content: "no" } },
       { name: "ssh_edit", arguments: { target: "main-ro", path: existingFile, edits: [{ old_text: "mode=prod", new_text: "mode=dev" }] } },
-      { name: "ssh_exec", arguments: { target: "main-ro", cwd: remoteSandbox, command: "Write-Output hi" } },
+      { name: "ssh_exec", arguments: { target: "main-ro", cwd: remoteSandbox, command: echoCmd("hi") } },
       { name: "ssh_upload", arguments: { target: "main-ro", local_path: roDlPath, remote_path: join(remoteSandbox, "up-ro.conf") } },
-      { name: "ssh_bg_start", arguments: { target: "main-ro", cwd: remoteSandbox, command: "Start-Sleep 5" } },
+      { name: "ssh_bg_start", arguments: { target: "main-ro", cwd: remoteSandbox, command: sleepCmd(5) } },
     ]) {
       const blocked = await mcpClient.callTool(call);
       expect(blocked.isError).toBe(true);
@@ -1028,7 +1048,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
         target: "main-box",
         cwd: remoteSandbox,
         label: "bg-ticker",
-        command: "Write-Output 'BG_STARTED'; Start-Sleep -Seconds 20; Write-Output 'BG_DONE'",
+        command: `${echoCmd("BG_STARTED")}; ${sleepCmd(20)}; ${echoCmd("BG_DONE")}`,
       },
     });
     expect(startRes.isError).not.toBe(true);
@@ -1074,7 +1094,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
       const entry = [...bgAuditEntries].reverse().find((r) => r.tool === toolName && r.ok === true);
       expect(entry, `missing ok audit entry for ${toolName}`).toBeDefined();
       expect(entry.target).toBe("main-box");
-      expect(entry.platform).toBe("windows");
+      expect(entry.platform).toBe(EXPECTED_PLATFORM);
       expect(entry.transport).toBe("ssh2");
     }
   }, 30_000);
@@ -1257,7 +1277,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
       arguments: {
         target: "main-box",
         cwd: cancelRemoteDir,
-        command: "Write-Output POOL_HEALTHY_AFTER_CANCEL",
+        command: echoCmd("POOL_HEALTHY_AFTER_CANCEL"),
       },
     });
     expect(check.isError, getText(check as never)).not.toBe(true);
@@ -1268,7 +1288,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     // Ensure main-box has an active pooled connection first
     const warm = await mcpClient.callTool({
       name: "ssh_exec",
-      arguments: { target: "main-box", cwd: remoteSandbox, command: "Write-Output WARM_OK" },
+      arguments: { target: "main-box", cwd: remoteSandbox, command: echoCmd("WARM_OK") },
     });
     expect(warm.isError, getText(warm as never)).not.toBe(true);
 
@@ -1277,7 +1297,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
 
     const recovered = await mcpClient.callTool({
       name: "ssh_exec",
-      arguments: { target: "main-box", cwd: remoteSandbox, command: "Write-Output PREFLIGHT_RECOVERED" },
+      arguments: { target: "main-box", cwd: remoteSandbox, command: echoCmd("PREFLIGHT_RECOVERED") },
     });
     expect(recovered.isError, getText(recovered as never)).not.toBe(true);
     expect(getText(recovered as never)).toContain("PREFLIGHT_RECOVERED");
@@ -1322,7 +1342,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
       arguments: {
         target: "main-box",
         cwd: remoteSandbox,
-        command: "Start-Sleep -Seconds 15",
+        command: sleepCmd(15),
         timeout_seconds: 20,
       },
     });
@@ -1343,7 +1363,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
       arguments: {
         target: "main-box",
         cwd: remoteSandbox,
-        command: "Write-Output RECOVERED_OK",
+        command: echoCmd("RECOVERED_OK"),
       },
     });
     expect(recover.isError).not.toBe(true);

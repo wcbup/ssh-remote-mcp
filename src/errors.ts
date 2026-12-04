@@ -15,7 +15,7 @@ export type ErrorCategory =
   | "REMOTE_ERROR"
   | "MCP_INTERNAL_ERROR";
 
-export const MCP_REPO_PATH = "D:/Draft/RR/ssh-remote-mcp";
+export const MCP_REPO_URL = "https://github.com/wcbup/ssh-remote-mcp";
 
 export class McpInternalError extends Error {
   readonly category: ErrorCategory = "MCP_INTERNAL_ERROR";
@@ -112,7 +112,7 @@ export function formatToolError(options: {
   if (options.category === "MCP_INTERNAL_ERROR") {
     return (
       `${header}\n`
-      + `Note: This appears to be an internal bug in ssh-remote-mcp (repo: ${MCP_REPO_PATH}). `
+      + `Note: This appears to be an internal bug in ssh-remote-mcp (${MCP_REPO_URL}/issues). `
       + `Even if you work around it to complete the user's task, explicitly report this error and ref ${options.reqId} to the user so the tool can be fixed.`
     );
   }

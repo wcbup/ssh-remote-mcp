@@ -1,61 +1,122 @@
 # ssh-remote-mcp
 
-Production-grade SSH MCP server for coding agents (Antigravity, Claude Code, Cursor, etc.).
+[![CI](https://github.com/wcbup/ssh-remote-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/wcbup/ssh-remote-mcp/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/ssh-remote-mcp.svg)](https://www.npmjs.com/package/ssh-remote-mcp)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-Connects your agent to multiple remote **Linux/Unix** (Bash, Zsh, POSIX `sh`, Alpine, BusyBox, OpenWrt) and **Windows** (PowerShell 7 / Windows PowerShell 5.1) servers over persistent SSH connections, with:
+Production-grade SSH MCP server for coding agents (**Antigravity**, **Claude Code**, **Cursor**, etc.).
 
-- **Multi-host connection pool**: explicit `target` on every tool call (safe under parallel tool calls, zero hidden-host drift)
-- **Zero hidden `cwd` state**: file tools require explicit absolute or `~` paths; `ssh_exec` / `ssh_bg_start` require explicit `cwd` (use `"~"` for system-wide commands) and abort if `cwd` does not exist
-- **Production file safety**: atomic same-directory temp-file writes, `overwrite: false` by default, CRLF/LF & permission preservation, `ssh_edit` with `expected_sha256` optimistic lock and `dry_run` diff preview, binary detection, remote line-range slicing for large files
-- **Streaming upload / download**: direct local disk ↔ remote disk transfers (never touches LLM context), SFTP over the pooled `ssh2` connection with automatic pipe fallback for minimal hosts lacking `sftp-server`, recursive directories with `exclude`, path-traversal protection, and SHA-256 verification
-- **Dual transport engine**: persistent `ssh2` primary (resolving `~/.ssh/config` via `ssh -G`, multi-hop `ProxyJump`, strict `known_hosts`, OpenSSH Agent, encrypted key passphrases, and local password credentials) with automatic OpenSSH CLI fallback for `ProxyCommand`, `CertificateFile`, hardware keys, etc.
-- **Detached remote background jobs**: survive SSH disconnects; support incremental log reading and real remote process-group / Windows process-tree termination
-- **Zero-LLM-secret policy, error diagnostics & audit log**: passwords/passphrases live strictly in local config/env vars (never in tool parameters), optional per-host `readOnly: true` / `allowHosts` / `denyHosts`, structured error categories (`VALIDATION_ERROR`, `POLICY_BLOCKED`, `CONFLICT`, `AUTH_OR_HOSTKEY_ERROR`, `TRANSPORT_LOST_IN_FLIGHT`, `REMOTE_ERROR`, `MCP_INTERNAL_ERROR`) with `req-xxxxxx` correlation IDs, safe single-retry pre-flight reconnect on stale half-open sockets, and rotating redacted JSONL audit logging (10 MiB rotation)
+Connects your coding agent to multiple remote **Linux/Unix** (Bash, Zsh, POSIX `sh`, Alpine, BusyBox, OpenWrt) and **Windows** (PowerShell 7 / Windows PowerShell 5.1) servers over persistent SSH connections, without leaking file contents or secrets into the LLM context.
+
+## Key Features
+
+- **Multi-host connection pool**: Explicit `target` on every tool call (safe under parallel tool calls, zero hidden-host drift) with automatic idle cleanup.
+- **Zero hidden `cwd` state**: File tools require explicit absolute or `~` paths; `ssh_exec` and `ssh_bg_start` require explicit `cwd` (use `"~"` for system-wide commands) and abort cleanly if `cwd` does not exist.
+- **Production file safety**: Atomic same-directory temp-file writes, `overwrite: false` by default, CRLF/LF & permission preservation, `ssh_edit` with `expected_sha256` optimistic lock and `dry_run` unified diff preview, binary detection, and remote line-range slicing for large files (>2 MiB).
+- **High-throughput SFTP upload / download**: Direct local disk ↔ remote disk transfers (never touches LLM context) using pipelined `ssh2` `fastPut` / `fastGet` (32 concurrent 32 KiB chunks), 60-second inactivity/stall watchdog (no arbitrary wall-clock cap on healthy large transfers), MCP `notifications/progress` streaming, clean `AbortSignal` cancellation with temp-file cleanup, automatic SSH pipe fallback for hosts without `sftp-server`, recursive directories with `exclude`, path-traversal protection, and SHA-256 verification.
+- **Dual transport engine**: Persistent `ssh2` primary (resolving `~/.ssh/config` via `ssh -G`, multi-hop `ProxyJump`, strict `known_hosts`, OpenSSH Agent, encrypted key passphrases, and local password credentials) with automatic OpenSSH CLI fallback for `ProxyCommand`, `CertificateFile`, hardware keys, etc.
+- **Detached remote background jobs**: Survive SSH disconnects (`setsid` on Unix, hidden detached PowerShell on Windows), support incremental log tailing (`byte_offset`), and terminate the full remote process group / process tree cleanly.
+- **Zero-LLM-secret policy, error diagnostics & audit log**: Passwords and passphrases live strictly in local config/env vars (never in MCP tool parameters), optional per-host `readOnly: true` / `allowHosts` / `denyHosts`, structured error categories (`VALIDATION_ERROR`, `POLICY_BLOCKED`, `CONFLICT`, `AUTH_OR_HOSTKEY_ERROR`, `TRANSPORT_LOST_IN_FLIGHT`, `REMOTE_ERROR`, `MCP_INTERNAL_ERROR`) with `req-xxxxxx` correlation IDs, safe single-retry pre-flight reconnect on stale half-open sockets, and rotating redacted JSONL audit logs (10 MiB rotation).
 
 ---
 
 ## Requirements
 
-- **Node.js >= 20** (tested on Node v24 on Windows)
+- **Node.js >= 20**
 - System **OpenSSH client** (`ssh` / `ssh.exe` and `ssh-keygen`) on `PATH`
 
-## Build & Test
+---
+
+## Quick Start
+
+### Antigravity (`~/.gemini/config/mcp_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "ssh-remote": {
+      "command": "npx",
+      "args": ["-y", "ssh-remote-mcp"],
+      "timeoutSeconds": -1
+    }
+  }
+}
+```
+
+> **Why `"timeoutSeconds": -1`?** Antigravity's default 180s MCP tool timeout can cut off healthy long-running commands (`ssh_exec` supports up to 600s) or large SFTP transfers. Every tool in `ssh-remote-mcp` enforces its own strict server-side timeout (or 60s stall watchdog for SFTP transfers), so setting `timeoutSeconds: -1` lets large transfers finish while hung operations still abort cleanly.
+
+### Claude Code
 
 ```bash
+claude mcp add ssh-remote -- npx -y ssh-remote-mcp
+```
+
+Or add to `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "ssh-remote": {
+      "command": "npx",
+      "args": ["-y", "ssh-remote-mcp"]
+    }
+  }
+}
+```
+
+### Cursor (`.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "ssh-remote": {
+      "command": "npx",
+      "args": ["-y", "ssh-remote-mcp"]
+    }
+  }
+}
+```
+
+### Build from Source
+
+```bash
+git clone https://github.com/wcbup/ssh-remote-mcp.git
+cd ssh-remote-mcp
 npm install
 npm run build
 npm test
 ```
 
-## Configure in Antigravity (`mcp_config.json`)
-
-Add `ssh-remote` to `~/.gemini/config/mcp_config.json`:
+Then point your MCP client to the compiled entry point:
 
 ```json
 {
   "mcpServers": {
     "ssh-remote": {
       "command": "node",
-      "args": ["D:/Draft/RR/ssh-remote-mcp/dist/index.js"],
-      "env": {
-        "SSH_REMOTE_MCP_CONFIG": "~/.config/ssh-remote-mcp/hosts.json"
-      }
+      "args": ["/path/to/ssh-remote-mcp/dist/index.js"]
     }
   }
 }
 ```
 
+---
+
 ## Authentication & Host Policy
 
 ### 1. Zero-config with `~/.ssh/config` + SSH Keys / Agent
 
-Any alias configured in `~/.ssh/config` (including `Include`, `Match`, `Port`, `IdentityFile`, `ProxyJump`) works automatically. On Windows, the OpenSSH Authentication Agent (`\\.\pipe\openssh-ssh-agent`) is used automatically when running.
+Any host alias configured in `~/.ssh/config` (including `Include`, `Match`, `Port`, `IdentityFile`, `ProxyJump`) works out of the box. On Windows, the OpenSSH Authentication Agent (`\\.\pipe\openssh-ssh-agent`) is used automatically when running.
 
 > **Host key verification is strict by default.** Before connecting to a new server, connect once manually with `ssh <target>` to verify its fingerprint and record it in `known_hosts`.
 
 ### 2. Passwords, Encrypted Key Passphrases & Production Guardrails (`hosts.json` / `secrets.json`)
 
-Default location: `%USERPROFILE%\.config\ssh-remote-mcp\hosts.json` (Windows) or `~/.config/ssh-remote-mcp/hosts.json` (Linux/macOS). Override with `SSH_REMOTE_MCP_CONFIG`.
+Default config location:
+- **Linux / macOS**: `~/.config/ssh-remote-mcp/hosts.json`
+- **Windows**: `%USERPROFILE%\.config\ssh-remote-mcp\hosts.json`
+
+Override with `SSH_REMOTE_MCP_CONFIG`. See [hosts.example.json](./hosts.example.json) for a starter template:
 
 ```json
 {
@@ -83,7 +144,7 @@ Default location: `%USERPROFILE%\.config\ssh-remote-mcp\hosts.json` (Windows) or
 }
 ```
 
-Optional separate `%USERPROFILE%\.config\ssh-remote-mcp\secrets.json` (override with `SSH_REMOTE_MCP_SECRETS`; on Linux/macOS must be `chmod 600`):
+Optional separate `secrets.json` (same directory, override with `SSH_REMOTE_MCP_SECRETS`; on Linux/macOS must be `chmod 600`):
 
 ```json
 {
@@ -128,12 +189,20 @@ You can also pass credentials purely via environment variables using the naming 
 | | `ssh_find` | Find remote files by glob (excludes `.git` and `node_modules`; prefers `rg` on Unix) |
 | | `ssh_grep` | Regex/literal content search across remote files (prefers `rg` on Unix) |
 | **Shell** | `ssh_exec` | Synchronous remote command execution; requires explicit `cwd` (or `"~"`); kills remote process tree on timeout/cancel |
-| **Transfer** | `ssh_upload` | Stream local file or directory to remote (SFTP primary + pipe fallback, `overwrite: false` default, SHA-256 verify) |
-| | `ssh_download` | Stream remote file or directory to local (path-traversal safe, `overwrite: false` default, SHA-256 verify, allowed on `readOnly` hosts) |
+| **Transfer** | `ssh_upload` | Pipelined SFTP upload (with pipe fallback, 60s stall watchdog, progress notifications, `overwrite: false` default, SHA-256 verify) |
+| | `ssh_download` | Pipelined SFTP download (path-traversal safe, 60s stall watchdog, progress notifications, `overwrite: false` default, SHA-256 verify, allowed on `readOnly` hosts) |
 | **Background** | `ssh_bg_start` | Start detached remote job (`cwd` required); survives SSH disconnects |
 | | `ssh_bg_status` | List jobs or inspect live status, exit code, and tail/incremental logs (`byte_offset`) |
 | | `ssh_bg_kill` | Signal remote process group (Unix) or validated process tree (Windows `taskkill /T /F`) and clean up |
 
+---
+
+## Acknowledgments
+
+Special thanks to **[@99percentpeople](https://github.com/99percentpeople)** and **[@99percentpeople/pi-ssh-remote](https://github.com/99percentpeople/pi-extensions#ssh-remote)** (MIT License). Portions of this project's `ssh2` / OpenSSH dual-transport architecture, `ssh -G` config and `ProxyJump` resolution, strict `known_hosts` verification, and remote Unix/Windows shell adapter patterns were adapted from or inspired by `pi-ssh-remote`.
+
+---
+
 ## License
 
-MIT
+[MIT](./LICENSE) © 2026 wcbup
