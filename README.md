@@ -14,7 +14,7 @@ Connects your coding agent to multiple remote **Linux/Unix** (Bash, Zsh, POSIX `
 - **Zero hidden `cwd` state**: File tools require explicit absolute or `~` paths; `ssh_exec` and `ssh_bg_start` require explicit `cwd` (use `"~"` for system-wide commands) and abort cleanly if `cwd` does not exist.
 - **Production file safety**: Atomic same-directory temp-file writes, `overwrite: false` by default, CRLF/LF & permission preservation, `ssh_edit` with `expected_sha256` optimistic lock and `dry_run` unified diff preview, binary detection, and remote line-range slicing for large files (>2 MiB).
 - **High-throughput SFTP upload / download**: Direct local disk ↔ remote disk transfers (never touches LLM context) using pipelined `ssh2` `fastPut` / `fastGet` (32 concurrent 32 KiB chunks), 60-second inactivity/stall watchdog (no arbitrary wall-clock cap on healthy large transfers), MCP `notifications/progress` streaming, clean `AbortSignal` cancellation with temp-file cleanup, automatic SSH pipe fallback for hosts without `sftp-server`, recursive directories with `exclude`, path-traversal protection, and SHA-256 verification.
-- **Dual transport engine**: Persistent `ssh2` primary (resolving `~/.ssh/config` via `ssh -G`, multi-hop `ProxyJump`, strict `known_hosts`, OpenSSH Agent, encrypted key passphrases, and local password credentials) with automatic OpenSSH CLI fallback for `ProxyCommand`, `CertificateFile`, hardware keys, etc.
+- **Dual transport engine**: Persistent `ssh2` primary (resolving `~/.ssh/config` via `ssh -G`, multi-hop `ProxyJump`, native `ProxyCommand` tunneling such as Cloudflare Tunnel `cloudflared` / AWS SSM / `nc` with full connection multiplexing & SFTP even on Windows, strict `known_hosts`, OpenSSH Agent, encrypted key passphrases, and local password credentials) with automatic OpenSSH CLI fallback for `CertificateFile`, `ProxyUseFdpass`, hardware keys, etc.
 - **Detached remote background jobs**: Survive SSH disconnects (`setsid` on Unix, hidden detached PowerShell on Windows), support incremental log tailing (`byte_offset`), and terminate the full remote process group / process tree cleanly.
 - **Zero-LLM-secret policy, error diagnostics & audit log**: Passwords and passphrases live strictly in local config/env vars (never in MCP tool parameters), optional per-host `readOnly: true` / `allowHosts` / `denyHosts`, structured error categories (`VALIDATION_ERROR`, `POLICY_BLOCKED`, `CONFLICT`, `AUTH_OR_HOSTKEY_ERROR`, `TRANSPORT_LOST_IN_FLIGHT`, `REMOTE_ERROR`, `MCP_INTERNAL_ERROR`) with `req-xxxxxx` correlation IDs, safe single-retry pre-flight reconnect on stale half-open sockets, and rotating redacted JSONL audit logs (10 MiB rotation).
 
@@ -28,6 +28,8 @@ Connects your coding agent to multiple remote **Linux/Unix** (Bash, Zsh, POSIX `
 ---
 
 ## Quick Start
+
+Published on npm as [`ssh-remote-mcp`](https://www.npmjs.com/package/ssh-remote-mcp) — run directly with `npx` (no clone or build required).
 
 ### Antigravity (`~/.gemini/config/mcp_config.json`)
 
@@ -106,7 +108,7 @@ Then point your MCP client to the compiled entry point:
 
 ### 1. Zero-config with `~/.ssh/config` + SSH Keys / Agent
 
-Any host alias configured in `~/.ssh/config` (including `Include`, `Match`, `Port`, `IdentityFile`, `ProxyJump`) works out of the box. On Windows, the OpenSSH Authentication Agent (`\\.\pipe\openssh-ssh-agent`) is used automatically when running.
+Any host alias configured in `~/.ssh/config` (including `Include`, `Match`, `Port`, `IdentityFile`, `ProxyJump`, and `ProxyCommand` such as `cloudflared access ssh`) works out of the box over a single persistent multiplexed `ssh2` connection. On Windows, the OpenSSH Authentication Agent (`\\.\pipe\openssh-ssh-agent`) is used automatically when running.
 
 > **Host key verification is strict by default.** Before connecting to a new server, connect once manually with `ssh <target>` to verify its fingerprint and record it in `known_hosts`.
 
@@ -136,8 +138,8 @@ Override with `SSH_REMOTE_MCP_CONFIG`. See [hosts.example.json](./hosts.example.
       "description": "Password-authenticated appliance",
       "password": "env:LEGACY_BOX_SSH_PASS"
     },
-    "cf-tunnel-host": {
-      "description": "Uses ProxyCommand cloudflared",
+    "cert-auth-host": {
+      "description": "Uses OpenSSH CertificateFile / hardware security key",
       "transport": "openssh"
     }
   }

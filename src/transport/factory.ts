@@ -39,8 +39,9 @@ function shouldFallbackFromSsh2(error: unknown): boolean {
     return true;
   }
   if (error instanceof Ssh2ConnectionError) {
-    // Only fall back on setup/compatibility issues, not explicit auth/hostkey rejection.
-    if (error.isAuthFailure) return false;
+    // Only fall back on setup/compatibility issues, not explicit auth/hostkey rejection
+    // or transient ProxyCommand network dial failures.
+    if (error.isAuthFailure || error.noFallback) return false;
     if (/host key|@revoked|known_hosts/i.test(error.message)) return false;
     return true;
   }
@@ -48,9 +49,9 @@ function shouldFallbackFromSsh2(error: unknown): boolean {
 }
 
 /**
- * Auto transport wrapper: starts with ssh2 (Windows default, persistent connection + SFTP),
+ * Auto transport wrapper: starts with ssh2 (persistent connection, native ProxyCommand + SFTP),
  * and transparently falls back to OpenSSH CLI if ssh2 reports an unsupported OpenSSH
- * directive (ProxyCommand, CertificateFile, PKCS11Provider, etc.) before establishing a session.
+ * directive (CertificateFile, ProxyUseFdpass, PKCS11Provider, etc.) before establishing a session.
  */
 class AutoFallbackSshClient implements SshRemoteClient {
   private delegate: SshRemoteClient;
@@ -220,9 +221,10 @@ export function createSshTransport(
     return makeOpenSsh(options);
   }
 
-  // `auto`: Prefer ssh2 (gives native persistent connection + SFTP + password/passphrase
-  // auth on Windows, Linux, and macOS), falling back to OpenSSH CLI automatically when
-  // ProxyCommand, CertificateFile, PKCS11Provider, or other OpenSSH-only features are used.
+  // `auto`: Prefer ssh2 (gives native persistent connection, ProxyCommand tunneling, SFTP,
+  // and password/passphrase auth on Windows, Linux, and macOS), falling back to OpenSSH CLI
+  // automatically when CertificateFile, ProxyUseFdpass, PKCS11Provider, or other OpenSSH-only
+  // features are used.
   const primary = makeSsh2(options);
   return new AutoFallbackSshClient(primary, () => makeOpenSsh(options));
 }

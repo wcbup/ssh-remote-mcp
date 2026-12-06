@@ -27,6 +27,8 @@ export interface PooledConnection {
   readonly adapter: RemoteAdapter;
   readonly environment: RemoteEnvironment;
   readonly warnings: string[];
+  /** Ensures initial connection warnings/fallback are recorded once in audit.jsonl, not repeated on every call. */
+  auditInitialWarningsLogged?: boolean;
   readonly connectedAt: number;
   lastUsedAt: number;
 }

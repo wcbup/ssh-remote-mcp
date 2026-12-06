@@ -40,6 +40,11 @@ describe("error classification and formatting", () => {
     expect(classifyError(new Error("SFTP operation 'rename' failed: Failure"))).toBe("REMOTE_ERROR");
     expect(classifyError(new Error("aborted"))).toBe("REMOTE_ERROR");
     expect(classifyError(new Error("SSH command failed (1): Permission denied"))).toBe("REMOTE_ERROR");
+    expect(
+      classifyError(
+        new Error("SSH connection failed before session started: EOF\nConnection closed by UNKNOWN port 65535"),
+      ),
+    ).toBe("REMOTE_ERROR");
   });
 
   it("classifies genuine internal bugs, checksum mismatches, and wrapper crashes as MCP_INTERNAL_ERROR", () => {

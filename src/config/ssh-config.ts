@@ -130,6 +130,7 @@ export interface ResolvedSsh2Endpoint {
   username: string;
   host: string;
   port: number;
+  proxyCommand?: string;
   warnings: string[];
   verification: { rejection?: string };
 }
@@ -487,6 +488,45 @@ export function parseProxyJump(value: string | undefined): ParsedProxyJump[] {
   });
 }
 
+export function expandProxyCommandTokens(
+  value: string,
+  tokens: { host: string; originalHost: string; port: number; username: string },
+): string {
+  const unsafe = /[\s\x00-\x1f\x7f;|&$`"'<>()^!\\*?%]/;
+  const assertSafeToken = (label: string, tokenVal: string): string => {
+    if (unsafe.test(tokenVal)) {
+      throw new Error(
+        `Invalid SSH target: ProxyCommand token ${label} contains unsafe shell characters`,
+      );
+    }
+    return tokenVal;
+  };
+  let result = "";
+  for (let index = 0; index < value.length; index++) {
+    const character = value[index];
+    if (character !== "%") {
+      result += character;
+      continue;
+    }
+    const token = value[++index];
+    if (!token) {
+      throw new Ssh2CompatibilityError("ProxyCommand ends with an incomplete token", ["ProxyCommand"]);
+    }
+    if (token === "%") result += "%";
+    else if (token === "h") result += assertSafeToken("host", tokens.host);
+    else if (token === "n") result += assertSafeToken("originalHost", tokens.originalHost);
+    else if (token === "p") result += String(tokens.port);
+    else if (token === "r") result += assertSafeToken("username", tokens.username);
+    else {
+      throw new Ssh2CompatibilityError(
+        `ProxyCommand uses unsupported token %${token}`,
+        ["ProxyCommand"],
+      );
+    }
+  }
+  return result;
+}
+
 export function expandProxyJumpTokens(
   value: string,
   tokens: { host: string; originalHost: string; port: number; username: string },
@@ -678,7 +718,6 @@ function hardUnsupportedOptions(
   role: "target" | "jump",
 ): string[] {
   const checks: Array<[string, string]> = [
-    ["proxycommand", "ProxyCommand"],
     ["knownhostscommand", "KnownHostsCommand"],
     ["pkcs11provider", "PKCS11Provider"],
   ];
@@ -686,6 +725,9 @@ function hardUnsupportedOptions(
   const unsupported: string[] = [];
   for (const [key, label] of checks) {
     if (!isNone(first(config, key))) unsupported.push(label);
+  }
+  if (enabled(first(config, "proxyusefdpass"))) {
+    unsupported.push("ProxyUseFdpass");
   }
   const skProvider = first(config, "securitykeyprovider");
   if (!isNone(skProvider) && skProvider?.toLowerCase() !== "internal") {
@@ -972,6 +1014,18 @@ async function resolveSsh2Endpoint(
     hostVerifier,
   };
 
+  const rawProxyCommand = first(openSsh, "proxycommand");
+  const originalHostForProxy = first(openSsh, "host")
+    ?? request.target.slice(request.target.lastIndexOf("@") + 1);
+  const proxyCommand = isNone(rawProxyCommand)
+    ? undefined
+    : expandProxyCommandTokens(rawProxyCommand!, {
+        host,
+        originalHost: originalHostForProxy,
+        port,
+        username,
+      });
+
   return {
     endpoint: {
       config,
@@ -979,6 +1033,7 @@ async function resolveSsh2Endpoint(
       username,
       host,
       port,
+      proxyCommand,
       warnings,
       verification,
     },
@@ -1043,6 +1098,25 @@ export async function resolveSsh2Connection(
       role: "jump",
     });
     proxyJumps.push(resolved.endpoint);
+  }
+
+  // ProxyCommand is supported on the outermost hop (either target directly when no ProxyJump,
+  // or proxyJumps[0] when hopping through a bastion). Inner hops already run over forwardOut.
+  if (proxyJumps.length > 0) {
+    for (let i = 1; i < proxyJumps.length; i++) {
+      if (proxyJumps[i]!.proxyCommand) {
+        throw new Ssh2CompatibilityError(
+          `ssh2 only supports ProxyCommand on the outermost hop (unsupported on jump ${proxyJumps[i]!.hostLabel})`,
+          ["ProxyCommand"],
+        );
+      }
+    }
+    if (target.endpoint.proxyCommand) {
+      throw new Ssh2CompatibilityError(
+        `ssh2 cannot combine ProxyJump with target ProxyCommand on ${target.endpoint.hostLabel}`,
+        ["ProxyCommand"],
+      );
+    }
   }
 
   if (proxyJumps.length > 0) {

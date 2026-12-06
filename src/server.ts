@@ -20,7 +20,7 @@ import {
 } from "./transport/pool.js";
 
 export const SERVER_NAME = "ssh-remote-mcp";
-export const SERVER_VERSION = "0.1.0";
+export const SERVER_VERSION = "0.1.1";
 
 export const MCP_INSTRUCTIONS = [
   "ssh-remote-mcp: Multi-host SSH MCP server for production Linux/Unix and Windows servers.",
@@ -89,9 +89,16 @@ function attachConnection(ctx: ToolAuditContext, conn: PooledConnection): void {
   ctx.target ??= conn.parsed.raw;
   ctx.platform = conn.environment.platform;
   ctx.transport = conn.client.transport;
-  if (conn.client.fallbackReason) {
-    ctx.degraded = true;
-    ctx.warnings.push(`Transport fallback (${conn.client.transport}): ${conn.client.fallbackReason}`);
+  if (!conn.auditInitialWarningsLogged) {
+    conn.auditInitialWarningsLogged = true;
+    if (conn.client.fallbackReason) {
+      ctx.degraded = true;
+    }
+    if (conn.warnings.length > 0) {
+      ctx.warnings.push(...conn.warnings);
+    } else if (conn.client.fallbackReason) {
+      ctx.warnings.push(`Transport fallback (${conn.client.transport}): ${conn.client.fallbackReason}`);
+    }
   }
 }
 
@@ -211,7 +218,7 @@ export function createSshMcpServer(
         ok: true,
         durationMs: Date.now() - started,
         degraded: ctx.degraded,
-        warnings: ctx.warnings,
+        warnings: [...new Set(ctx.warnings)],
         summary: ctx.summary,
       });
       return result;
@@ -235,7 +242,7 @@ export function createSshMcpServer(
         ok: false,
         durationMs: Date.now() - started,
         degraded: ctx.degraded,
-        warnings: ctx.warnings,
+        warnings: [...new Set(ctx.warnings)],
         summary: ctx.summary,
         errorCategory: category,
         error: safeMessage,
@@ -331,9 +338,6 @@ export function createSshMcpServer(
             forceReconnect: args.reconnect,
           });
           attachConnection(ctx, conn);
-          if (conn.warnings.length > 0) {
-            ctx.warnings.push(...conn.warnings);
-          }
           if (!args.reconnect) {
             await conn.adapter.stat(conn.environment.home, extra.signal);
           }

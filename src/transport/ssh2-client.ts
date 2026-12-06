@@ -1,3 +1,4 @@
+import type { Duplex } from "node:stream";
 import ssh2, {
   type Client as RawSsh2Client,
   type ClientChannel,
@@ -10,6 +11,7 @@ import {
   type Ssh2ConfigResolverOptions,
 } from "../config/ssh-config.js";
 import { SshCompletionFrameFilter } from "./completion.js";
+import { spawnProxyCommand, type ProxyCommandHandle } from "./proxy-command.js";
 import {
   InFlightTransportError,
   SftpUnavailableError,
@@ -80,6 +82,7 @@ export class Ssh2Client implements SshRemoteClient {
 
   private readonly channels = new Set<ClientChannel>();
   private readonly tunnelChannels = new Set<ClientChannel>();
+  private readonly proxyHandles = new Set<ProxyCommandHandle>();
   private readonly connectionClients = new Set<RawSsh2Client>();
   private readonly connectingClients = new Set<RawSsh2Client>();
   private readonly channelWaiters: ChannelWaiter[] = [];
@@ -162,6 +165,12 @@ export class Ssh2Client implements SshRemoteClient {
       } catch {}
     }
     this.tunnelChannels.clear();
+    for (const proxy of this.proxyHandles) {
+      try {
+        proxy.close();
+      } catch {}
+    }
+    this.proxyHandles.clear();
     for (const client of clients) {
       if (client === source) continue;
       try {
@@ -172,7 +181,8 @@ export class Ssh2Client implements SshRemoteClient {
 
   private connectEndpoint(
     endpoint: ResolvedSsh2Endpoint,
-    socket?: ClientChannel,
+    socket?: ClientChannel | Duplex,
+    proxyHandle?: ProxyCommandHandle,
   ): Promise<RawSsh2Client> {
     if (this.disposed) return Promise.reject(new Error("SSH client is closed"));
     const client = this.createClient();
@@ -182,21 +192,58 @@ export class Ssh2Client implements SshRemoteClient {
       let settled = false;
       let setupTimeout: ReturnType<typeof setTimeout> | undefined;
 
-      const rejectSetup = (error: unknown) => {
+      const rejectSetup = (error: unknown, timedOut = false) => {
         if (settled) return;
         settled = true;
         if (setupTimeout) clearTimeout(setupTimeout);
         this.connectingClients.delete(client);
+        // Capture proxy state BEFORE closing it so healthy-proxy stderr never overwrites real SSH errors.
+        const proxyFailed = proxyHandle?.hasFailedOrClosed() ?? false;
+        const proxyHadSpawnError = proxyHandle?.hadSpawnError() ?? false;
+        const proxyDetail = proxyFailed ? proxyHandle?.failureDetail() : undefined;
         try {
           client.destroy();
         } catch {}
+        if (proxyHandle) {
+          this.proxyHandles.delete(proxyHandle);
+          try {
+            proxyHandle.close();
+          } catch {}
+        }
         const verification = endpoint.verification.rejection;
-        const detail = verification ?? errorText(error);
+        const errLevel =
+          error && typeof error === "object"
+            ? (error as { level?: unknown }).level
+            : undefined;
         const isAuthFailure = !verification && isAuthErrorObject(error);
+        const isHandshakeError = !verification && errLevel === "handshake";
+        const rawDetail =
+          verification
+          ?? (isAuthFailure || isHandshakeError
+            ? errorText(error)
+            : proxyDetail ?? errorText(error));
+        // If ProxyCommand spawned cleanly and hit a transient network/dial timeout or EOF,
+        // avoid permanently downgrading this target to non-multiplexed OpenSSH CLI.
+        const isTransientProxyDialFailure =
+          Boolean(proxyHandle)
+          && !proxyHadSpawnError
+          && !isAuthFailure
+          && !isHandshakeError
+          && !verification
+          && (timedOut
+            || (proxyFailed
+              && proxyDetail !== undefined
+              && /eof|timeout|timed out|connection (?:refused|reset|closed)|websocket|tls handshake|dial|network/i.test(
+                proxyDetail,
+              )));
         reject(
           new Ssh2ConnectionError(
-            `ssh2 connection to ${endpoint.hostLabel} failed: ${detail}`,
-            { cause: error, isAuthFailure },
+            `ssh2 connection to ${endpoint.hostLabel} failed: ${rawDetail}`,
+            {
+              cause: error,
+              isAuthFailure,
+              noFallback: isTransientProxyDialFailure,
+            },
           ),
         );
       };
@@ -242,7 +289,10 @@ export class Ssh2Client implements SshRemoteClient {
 
       const timeoutMilliseconds = Math.max(1_000, endpoint.config.readyTimeout ?? 10_000);
       setupTimeout = setTimeout(() => {
-        rejectSetup(new Error(`authentication setup timed out after ${timeoutMilliseconds}ms`));
+        rejectSetup(
+          new Error(`authentication setup timed out after ${timeoutMilliseconds}ms`),
+          true,
+        );
       }, timeoutMilliseconds);
       setupTimeout.unref?.();
 
@@ -335,11 +385,27 @@ export class Ssh2Client implements SshRemoteClient {
 
     const endpoints: ResolvedSsh2Endpoint[] = [...jumps, resolved];
     const clients: RawSsh2Client[] = [];
-    let socket: ClientChannel | undefined;
+    let socket: ClientChannel | Duplex | undefined;
     try {
       for (let index = 0; index < endpoints.length; index++) {
         const endpoint = endpoints[index]!;
-        const client = await this.connectEndpoint(endpoint, socket);
+        let proxyHandle: ProxyCommandHandle | undefined;
+        if (index === 0 && endpoint.proxyCommand) {
+          try {
+            proxyHandle = spawnProxyCommand(endpoint.proxyCommand, {
+              platform: this.resolverOptions.platform,
+              env: this.resolverOptions.env,
+            });
+          } catch (error) {
+            throw new Ssh2ConnectionError(
+              `ssh2 ProxyCommand failed to start for ${endpoint.hostLabel}: ${errorText(error)}`,
+              { cause: error, noFallback: false },
+            );
+          }
+          this.proxyHandles.add(proxyHandle);
+          socket = proxyHandle.stream;
+        }
+        const client = await this.connectEndpoint(endpoint, socket, proxyHandle);
         clients.push(client);
         const next = endpoints[index + 1];
         if (next) socket = await this.openForward(client, endpoint, next);
@@ -1032,7 +1098,16 @@ export class Ssh2Client implements SshRemoteClient {
       } catch {}
     }
     this.tunnelChannels.clear();
-    if (clients.length === 0) return;
+    const proxiesToClose = [...this.proxyHandles];
+    this.proxyHandles.clear();
+    if (clients.length === 0) {
+      for (const proxy of proxiesToClose) {
+        try {
+          proxy.close();
+        } catch {}
+      }
+      return;
+    }
 
     await new Promise<void>((resolvePromise) => {
       const pending = new Set(clients);
@@ -1041,6 +1116,11 @@ export class Ssh2Client implements SshRemoteClient {
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
+        for (const proxy of proxiesToClose) {
+          try {
+            proxy.close();
+          } catch {}
+        }
         resolvePromise();
       };
       const timeout = setTimeout(() => {

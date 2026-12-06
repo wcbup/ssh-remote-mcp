@@ -162,8 +162,11 @@ describe.skipIf(!HAS_POSIX_SH)("UnixAdapter (real POSIX sh / bash)", () => {
   });
 
   it("supports listDirectory, findEntries, grep, and fail-closed exec cwd", async () => {
-    mkdirSync(join(tmpWinDir, "pkg", ".git"), { recursive: true });
+    mkdirSync(join(tmpWinDir, "pkg", ".git", "hooks"), { recursive: true });
+    mkdirSync(join(tmpWinDir, "pkg", "node_modules", "dep"), { recursive: true });
     writeFileSync(join(tmpWinDir, "pkg", ".git", "HEAD"), "ref: refs/heads/main\nNEEDLE\n");
+    writeFileSync(join(tmpWinDir, "pkg", ".git", "hooks", "pre-commit.sample"), "NEEDLE_HOOK\n");
+    writeFileSync(join(tmpWinDir, "pkg", "node_modules", "dep", "index.js"), "NEEDLE_DEP\n");
     writeFileSync(join(tmpWinDir, "pkg", "hello.conf"), "alpha=1\nNEEDLE_VALUE=42\n");
 
     const listed = await adapter.listDirectory(`${tmpPosixDir}/pkg`);
@@ -172,10 +175,21 @@ describe.skipIf(!HAS_POSIX_SH)("UnixAdapter (real POSIX sh / bash)", () => {
     const found = await adapter.findEntries(`${tmpPosixDir}/pkg`, "*.conf", 50);
     expect(found.map((e) => e.path)).toContain("hello.conf");
 
+    // Wildcard "*" MUST still exclude .git and node_modules (regression for ripgrep -g ordering!)
+    const foundAll = await adapter.findEntries(`${tmpPosixDir}/pkg`, "*", 50);
+    const allPaths = foundAll.map((e) => e.path);
+    expect(allPaths).toContain("hello.conf");
+    expect(allPaths.some((p) => p === ".git" || p.startsWith(".git/") || p.includes("/.git/"))).toBe(false);
+    expect(allPaths.some((p) => p === "node_modules" || p.startsWith("node_modules/"))).toBe(false);
+
     const matches = await adapter.grep(`${tmpPosixDir}/pkg`, "NEEDLE", { limit: 20 });
-    // .git MUST be excluded!
+    // .git and node_modules MUST be excluded!
     expect(matches.map((m) => m.path)).toEqual(["hello.conf"]);
     expect(matches[0]!.lineNumber).toBe(2);
+
+    // Wildcard glob "*" in ssh_grep MUST also keep .git and node_modules excluded!
+    const globMatches = await adapter.grep(`${tmpPosixDir}/pkg`, "NEEDLE", { glob: "*", limit: 20 });
+    expect(globMatches.map((m) => m.path)).toEqual(["hello.conf"]);
 
     // exec with nonexistent cwd MUST fail closed with exit 66
     const bad = await adapter.exec("echo SHOULD_NOT_RUN", `${tmpPosixDir}/nope-missing`);

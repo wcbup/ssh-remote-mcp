@@ -286,6 +286,7 @@ async function startTestSshServer(options: {
     { hostKeys: [keyPair.private] },
     (client) => {
       activeConnections.add(client);
+      client.on("error", () => {});
       client.on("close", () => activeConnections.delete(client));
 
       client.on("authentication", (ctx) => {
@@ -319,6 +320,7 @@ async function startTestSshServer(options: {
           client.on("tcpip", (accept, reject, info) => {
             const sock = netConnect(info.destPort, info.destIP, () => {
               const channel = accept();
+              channel.on("error", () => {});
               sock.pipe(channel);
               channel.pipe(sock);
               channel.on("close", () => sock.destroy());
@@ -372,8 +374,15 @@ async function startTestSshServer(options: {
             } else {
               child = spawn("/bin/sh", ["-c", cmd], {
                 stdio: ["pipe", "pipe", "pipe"],
+                detached: true,
               });
             }
+
+            stream.on("error", () => {});
+            stream.stderr.on("error", () => {});
+            child.stdin!.on("error", () => {});
+            child.stdout!.on("error", () => {});
+            child.stderr!.on("error", () => {});
 
             stream.pipe(child.stdin!);
             child.stdout!.pipe(stream, { end: false });
@@ -395,8 +404,19 @@ async function startTestSshServer(options: {
             stream.on("close", () => {
               if (!exited) {
                 try {
-                  child.kill();
-                } catch {}
+                  if (!IS_WIN && child.pid) {
+                    process.kill(-child.pid, "SIGKILL");
+                  } else {
+                    child.kill();
+                  }
+                } catch {
+                  try {
+                    child.kill();
+                  } catch {}
+                }
+                child.stdout?.destroy();
+                child.stderr?.destroy();
+                child.unref?.();
               }
             });
           });
@@ -507,6 +527,23 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     );
 
     const norm = (p: string) => p.replace(/\\/g, "/");
+    const proxyBridgePath = join(rootTmp, "proxy-bridge.mjs");
+    writeFileSync(
+      proxyBridgePath,
+      [
+        'import { connect } from "node:net";',
+        "const host = process.argv[2];",
+        "const port = Number(process.argv[3]);",
+        "const sock = connect(port, host, () => { process.stderr.write('INF Established tunnel to ' + host + '\\n'); });",
+        "process.stdin.on('error', () => {});",
+        "process.stdout.on('error', () => {});",
+        "sock.on('error', (err) => { process.stderr.write(String(err.message) + '\\n'); process.exit(1); });",
+        "process.stdin.pipe(sock);",
+        "sock.pipe(process.stdout);",
+        "sock.on('close', () => process.exit(0));",
+        "process.stdin.on('end', () => sock.end());",
+      ].join("\n"),
+    );
     sshConfigPath = join(rootTmp, "ssh_config");
     writeFileSync(
       sshConfigPath,
@@ -547,6 +584,26 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
         `  UserKnownHostsFile ${norm(knownHostsPath)}`,
         "  GlobalKnownHostsFile none",
         "",
+        "Host via-proxycmd",
+        "  HostName 127.0.0.1",
+        `  Port ${mainServer.port}`,
+        "  User testops",
+        `  ProxyCommand "${norm(process.execPath)}" "${norm(proxyBridgePath)}" %h %p`,
+        `  IdentityFile ${norm(clientKeyPath)}`,
+        "  IdentitiesOnly yes",
+        `  UserKnownHostsFile ${norm(knownHostsPath)}`,
+        "  GlobalKnownHostsFile none",
+        "",
+        "Host via-proxycmd-badauth",
+        "  HostName 127.0.0.1",
+        `  Port ${mainServer.port}`,
+        "  User wronguser",
+        `  ProxyCommand "${norm(process.execPath)}" "${norm(proxyBridgePath)}" %h %p`,
+        `  IdentityFile ${norm(clientKeyPath)}`,
+        "  IdentitiesOnly yes",
+        `  UserKnownHostsFile ${norm(knownHostsPath)}`,
+        "  GlobalKnownHostsFile none",
+        "",
         "Host untrusted-box",
         "  HostName 127.0.0.1",
         `  Port ${untrustedServer.port}`,
@@ -572,6 +629,8 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
             transport: "ssh2",
           },
           "via-jump": { description: "Host behind bastion", transport: "ssh2" },
+          "via-proxycmd": { description: "Host over native ssh2 ProxyCommand", transport: "auto" },
+          "via-proxycmd-badauth": { description: "Bad auth over healthy ProxyCommand", transport: "auto" },
           "untrusted-box": { transport: "ssh2" },
         },
       },
@@ -1012,6 +1071,67 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     expect(res.isError).not.toBe(true);
     expect(getText(res as never)).toContain("THROUGH_BASTION_OK");
   });
+
+  it("runs ProxyCommand natively over persistent ssh2 with parallel calls and SFTP", async () => {
+    const connRes = await mcpClient.callTool({
+      name: "ssh_connect",
+      arguments: { target: "via-proxycmd" },
+    });
+    expect(connRes.isError, getText(connRes as never)).not.toBe(true);
+    const connData = JSON.parse(getText(connRes as never));
+    expect(connData.connected).toBe(true);
+    expect(connData.transport).toBe("ssh2");
+    expect(connData.reusesConnection).toBe(true);
+
+    // Parallel calls must reuse the single persistent ProxyCommand tunnel cleanly
+    const [r1, r2, r3] = await Promise.all([
+      mcpClient.callTool({
+        name: "ssh_exec",
+        arguments: { target: "via-proxycmd", cwd: remoteSandbox, command: echoCmd("PROXY_PAR_1") },
+      }),
+      mcpClient.callTool({
+        name: "ssh_exec",
+        arguments: { target: "via-proxycmd", cwd: remoteSandbox, command: echoCmd("PROXY_PAR_2") },
+      }),
+      mcpClient.callTool({
+        name: "ssh_ls",
+        arguments: { target: "via-proxycmd", path: remoteSandbox },
+      }),
+    ]);
+    expect(r1.isError, getText(r1 as never)).not.toBe(true);
+    expect(r2.isError, getText(r2 as never)).not.toBe(true);
+    expect(r3.isError, getText(r3 as never)).not.toBe(true);
+    expect(getText(r1 as never)).toContain("PROXY_PAR_1");
+    expect(getText(r2 as never)).toContain("PROXY_PAR_2");
+
+    // Native SFTP works directly over the persistent ProxyCommand tunnel
+    const proxyLocal = join(localSandbox, "proxy-upload.bin");
+    const proxyRemote = join(remoteSandbox, "proxy-upload.bin");
+    writeFileSync(proxyLocal, randomBytes(64 * 1024));
+    const upRes = await mcpClient.callTool({
+      name: "ssh_upload",
+      arguments: { target: "via-proxycmd", local_path: proxyLocal, remote_path: proxyRemote },
+    });
+    expect(upRes.isError, getText(upRes as never)).not.toBe(true);
+    const upData = JSON.parse(getText(upRes as never));
+    expect(upData.transport).toBe("sftp");
+    expect(upData.checksumVerified).toBe(true);
+
+    const disc = await mcpClient.callTool({
+      name: "ssh_disconnect",
+      arguments: { target: "via-proxycmd" },
+    });
+    expect(disc.isError).not.toBe(true);
+
+    // Healthy proxy stderr ('INF Established tunnel') must NOT clobber real SSH auth errors
+    const badAuth = await mcpClient.callTool({
+      name: "ssh_connect",
+      arguments: { target: "via-proxycmd-badauth" },
+    });
+    expect(badAuth.isError).toBe(true);
+    expect(getText(badAuth as never)).toContain("[AUTH_OR_HOSTKEY_ERROR]");
+    expect(getText(badAuth as never)).toMatch(/authentication methods failed/i);
+  }, 25_000);
 
   it("enforces readOnly=true host policy while permitting read and download", async () => {
     const existingFile = join(remoteSandbox, "app.conf");

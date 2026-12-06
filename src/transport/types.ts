@@ -115,10 +115,15 @@ export class Ssh2CompatibilityError extends Error {
 
 export class Ssh2ConnectionError extends Error {
   readonly isAuthFailure: boolean;
+  readonly noFallback: boolean;
 
-  constructor(message: string, options?: ErrorOptions & { isAuthFailure?: boolean }) {
+  constructor(
+    message: string,
+    options?: ErrorOptions & { isAuthFailure?: boolean; noFallback?: boolean },
+  ) {
     super(message, options);
     this.name = "Ssh2ConnectionError";
     this.isAuthFailure = options?.isAuthFailure === true;
+    this.noFallback = options?.noFallback === true;
   }
 }

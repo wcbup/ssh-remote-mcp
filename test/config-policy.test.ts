@@ -4,12 +4,14 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { PolicyStore } from "../src/config/hosts-policy.js";
 import {
+  expandProxyCommandTokens,
   expandProxyJumpTokens,
   listSshConfigAliases,
   parseKnownHostSearchOutput,
   parseOpenSshConfig,
   parseProxyJump,
 } from "../src/config/ssh-config.js";
+import { parseSimpleCommandLine } from "../src/transport/proxy-command.js";
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -44,6 +46,90 @@ describe("ssh-config parsers", () => {
         username: "ops",
       }),
     ).toBe("ops@bastion-prod:2222%");
+
+    expect(
+      expandProxyCommandTokens('"C:/Program Files (x86)/cloudflared/cloudflared.exe" access ssh --hostname %h --port %p --user %r', {
+        host: "ssh.example.com",
+        originalHost: "hermes-server",
+        port: 22,
+        username: "root",
+      }),
+    ).toBe('"C:/Program Files (x86)/cloudflared/cloudflared.exe" access ssh --hostname ssh.example.com --port 22 --user root');
+
+    expect(() =>
+      expandProxyCommandTokens("nc %h %k", {
+        host: "ssh.example.com",
+        originalHost: "hermes",
+        port: 22,
+        username: "root",
+      }),
+    ).toThrow(/unsupported token %k/i);
+
+    expect(() =>
+      expandProxyCommandTokens("nc %h %p", {
+        host: "bad;whoami",
+        originalHost: "hermes",
+        port: 22,
+        username: "root",
+      }),
+    ).toThrow(/Invalid SSH target.*unsafe shell characters/i);
+
+    expect(() =>
+      expandProxyCommandTokens("nc %h %p", {
+        host: "evil%COMSPEC%",
+        originalHost: "hermes",
+        port: 22,
+        username: "root",
+      }),
+    ).toThrow(/Invalid SSH target.*unsafe shell characters/i);
+
+    // Unused %r must not reject Windows DOMAIN\user when ProxyCommand only references %h/%p
+    expect(
+      expandProxyCommandTokens("nc %h %p", {
+        host: "ssh.example.com",
+        originalHost: "win-box",
+        port: 22,
+        username: "CORP\\alice",
+      }),
+    ).toBe("nc ssh.example.com 22");
+
+    expect(
+      parseSimpleCommandLine(
+        '"C:/Program Files (x86)/cloudflared/cloudflared.exe" access ssh --hostname ssh.example.com',
+        "win32",
+      ),
+    ).toEqual([
+      "C:/Program Files (x86)/cloudflared/cloudflared.exe",
+      "access",
+      "ssh",
+      "--hostname",
+      "ssh.example.com",
+    ]);
+    expect(
+      parseSimpleCommandLine(
+        '"C:/Program Files (x86)/Google/Cloud SDK/bin/gcloud.cmd" compute start-iap-tunnel host 22',
+        "win32",
+      ),
+    ).toBeNull();
+    expect(parseSimpleCommandLine("exec nc -X connect example.com 22", "linux")).toEqual([
+      "nc",
+      "-X",
+      "connect",
+      "example.com",
+      "22",
+    ]);
+    expect(parseSimpleCommandLine("nc -X connect -x 127.0.0.1:7897 example.com 22", "linux")).toEqual([
+      "nc",
+      "-X",
+      "connect",
+      "-x",
+      "127.0.0.1:7897",
+      "example.com",
+      "22",
+    ]);
+    expect(parseSimpleCommandLine("foo | bar", "linux")).toBeNull();
+    expect(parseSimpleCommandLine("HTTP_PROXY=http://127.0.0.1:7897 nc host 22", "linux")).toBeNull();
+    expect(parseSimpleCommandLine('cmd /c echo %USERPROFILE%', "win32")).toBeNull();
   });
 
   it("parses ssh-keygen -F known_hosts output including @revoked and @cert-authority", () => {

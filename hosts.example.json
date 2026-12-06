@@ -16,8 +16,8 @@
       "password": "env:MY_HOST_SSH_PASSWORD",
       "transport": "ssh2"
     },
-    "proxycommand-host-example": {
-      "description": "Host using OpenSSH ProxyCommand (e.g. cloudflared / SSM)",
+    "cert-host-example": {
+      "description": "Host using OpenSSH CertificateFile / hardware security key",
       "transport": "openssh"
     }
   }

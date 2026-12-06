@@ -425,18 +425,20 @@ emit() {
   [ "$count" -ge "$limit" ]
 }
 if command -v rg >/dev/null 2>&1; then
-  rg --files --hidden -0 -g '!**/.git/**' -g '!**/node_modules/**' -g "$pattern" . | tr '\\0' '\\n' | {
+  rg --files --hidden -0 --glob="$pattern" -g '!.git' -g '!.git/**' -g '!**/.git/**' -g '!node_modules' -g '!node_modules/**' -g '!**/node_modules/**' . | tr '\\0' '\\n' | {
     while IFS= read -r rel; do
       rel="\${rel#./}"
+      case "$rel" in .git|.git/*|node_modules|node_modules/*|*/.git|*/.git/*|*/node_modules|*/node_modules/*) continue ;; esac
       emit "$rel" && break
     done
     exit 0
   }
 else
-  find . -mindepth 1 -print0 | tr '\\0' '\\n' | {
+  find . -type d \\( -name .git -o -name node_modules \\) -prune -o -print0 | tr '\\0' '\\n' | {
     while IFS= read -r candidate; do
+      [ "$candidate" = "." ] && continue
       rel="\${candidate#./}"
-      case "$rel" in .git|.git/*|node_modules|node_modules/*|*/.git/*|*/node_modules/*) continue ;; esac
+      case "$rel" in .git|.git/*|node_modules|node_modules/*|*/.git|*/.git/*|*/node_modules|*/node_modules/*) continue ;; esac
       if [ "$pattern" != "\${pattern%/*}" ]; then target="$rel"; else target="\${rel##*/}"; fi
       case "$target" in $pattern) emit "$rel" && break ;; esac
     done
@@ -469,13 +471,21 @@ exit 0
       "--line-number",
       "--color=never",
       "--hidden",
+      ...(options.ignoreCase ? ["--ignore-case"] : []),
+      ...(options.literal ? ["--fixed-strings"] : []),
+      ...(options.glob ? [`--glob=${options.glob}`] : []),
+      "--glob",
+      "!.git",
+      "--glob",
+      "!.git/**",
       "--glob",
       "!**/.git/**",
       "--glob",
+      "!node_modules",
+      "--glob",
+      "!node_modules/**",
+      "--glob",
       "!**/node_modules/**",
-      ...(options.ignoreCase ? ["--ignore-case"] : []),
-      ...(options.literal ? ["--fixed-strings"] : []),
-      ...(options.glob ? ["--glob", options.glob] : []),
       "--",
       pattern,
     ];

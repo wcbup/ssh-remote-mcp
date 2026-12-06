@@ -468,13 +468,40 @@ export class OpenSshClient implements SshRemoteClient {
           return;
         }
         const stderrText = Buffer.concat(stderr).toString("utf8");
-        if (code === 255 && /broken pipe|connection.*closed|client_loop: send disconnect/i.test(stderrText)) {
-          reject(
-            new InFlightTransportError(
-              `OpenSSH connection dropped in flight: ${stderrText.trim().slice(0, 400)}`,
-            ),
-          );
-          return;
+        if (code === 255) {
+          // `client_loop` only executes after the SSH session was already established.
+          if (/client_loop: send disconnect/i.test(stderrText)) {
+            reject(
+              new InFlightTransportError(
+                `OpenSSH connection dropped in flight: ${stderrText.trim().slice(0, 400)}`,
+              ),
+            );
+            return;
+          }
+          if (
+            /connection closed by unknown port 65535|kex_exchange_identification|banner exchange|ssh: connect to host .*|ssh: could not resolve hostname/i.test(
+              stderrText,
+            )
+            || (stdoutBytes === 0
+              && /connection refused|no route to host|operation timed out|connection timed out/i.test(
+                stderrText,
+              ))
+          ) {
+            reject(
+              new Error(
+                `SSH connection failed before session started: ${stderrText.trim().slice(0, 400)}`,
+              ),
+            );
+            return;
+          }
+          if (/broken pipe|connection.*closed/i.test(stderrText)) {
+            reject(
+              new InFlightTransportError(
+                `OpenSSH connection dropped in flight: ${stderrText.trim().slice(0, 400)}`,
+              ),
+            );
+            return;
+          }
         }
         resolvePromise({
           stdout: Buffer.concat(stdout),
