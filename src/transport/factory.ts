@@ -40,7 +40,7 @@ function shouldFallbackFromSsh2(error: unknown): boolean {
   }
   if (error instanceof Ssh2ConnectionError) {
     // Only fall back on setup/compatibility issues, not explicit auth/hostkey rejection
-    // or transient ProxyCommand network dial failures.
+    // or transient direct/ProxyCommand network dial failures.
     if (error.isAuthFailure || error.noFallback) return false;
     if (/host key|@revoked|known_hosts/i.test(error.message)) return false;
     return true;

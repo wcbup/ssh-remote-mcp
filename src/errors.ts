@@ -12,6 +12,7 @@ export type ErrorCategory =
   | "CONFLICT"
   | "AUTH_OR_HOSTKEY_ERROR"
   | "TRANSPORT_LOST_IN_FLIGHT"
+  | "CANCELLED"
   | "REMOTE_ERROR"
   | "MCP_INTERNAL_ERROR";
 
@@ -86,12 +87,20 @@ export function classifyError(error: unknown): ErrorCategory {
     return "AUTH_OR_HOSTKEY_ERROR";
   }
 
+  // Caller / MCP client cancellation (AbortSignal)
+  if (
+    (error instanceof Error && error.name === "AbortError")
+    || /^(?:aborted|cancelled|Request cancelled by MCP client\b.*)$/i.test(msg.trim())
+  ) {
+    return "CANCELLED";
+  }
+
   // Expected remote / network / operational errors
   if (
     error instanceof Ssh2ConnectionError
     || error instanceof Ssh2CompatibilityError
     || error instanceof SftpUnavailableError
-    || /(?:Remote |Local )?(?:file|path|directory) not found|File not found|Path not found|Directory not found|Parent directory does not exist|is a directory|Not a directory|appears to be binary|Refusing to text-edit binary|Remote cwd does not exist|timed out|timeout:\d|Transfer stalled|Transfer aborted:|SFTP (?:operation|transfer) .* failed|SFTP session startup timed out|No such file|No response from server|Connection lost|^aborted$|Unknown background job_id|Permission denied|Access to the path .* is denied|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ENOSPC|EACCES|EPERM|EBUSY|ENOENT|EISDIR|EROFS|Could not detect a supported remote shell|SSH connection failed|SSH transport failed|SSH client is closed|SSH command failed/i.test(
+    || /(?:Remote |Local )?(?:file|path|directory) not found|File not found|Path not found|Directory not found|Parent directory does not exist|is a directory|Not a directory|appears to be binary|Refusing to text-edit binary|Remote cwd does not exist|timed out|timeout:\d|Transfer stalled|Transfer aborted:|SFTP (?:operation|transfer) .* failed|SFTP session startup timed out|No such file|No response from server|Connection lost|Unknown background job_id|Permission denied|Access to the path .* is denied|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ENOSPC|EACCES|EPERM|EBUSY|ENOENT|EISDIR|EROFS|Could not detect a supported remote shell|SSH connection failed|SSH transport failed|SSH client is closed|SSH command failed/i.test(
       msg,
     )
   ) {
@@ -100,6 +109,13 @@ export function classifyError(error: unknown): ErrorCategory {
 
   // Anything else unrecognized is surfaced as a suspected MCP internal error
   return "MCP_INTERNAL_ERROR";
+}
+
+export function normalizeErrorMessage(category: ErrorCategory, message: string): string {
+  if (category === "CANCELLED" && /^(?:aborted|cancelled)$/i.test(message.trim())) {
+    return "Request cancelled by MCP client (AbortSignal triggered)";
+  }
+  return message;
 }
 
 export function formatToolError(options: {

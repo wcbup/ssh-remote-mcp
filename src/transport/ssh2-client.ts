@@ -38,6 +38,44 @@ function isRecoverableAgentError(error: Error): boolean {
   return (error as Error & { level?: unknown }).level === "agent";
 }
 
+const DIRECT_NETWORK_ERROR_LEVELS = new Set([
+  "client-timeout",
+  "client-socket",
+  "client-dns",
+]);
+
+const DIRECT_NETWORK_ERROR_CODES = new Set([
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EHOSTDOWN",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+]);
+
+function isDirectNetworkErrorObject(error: unknown): boolean {
+  if (error && typeof error === "object") {
+    const { level, code } = error as { level?: unknown; code?: unknown };
+    if (typeof level === "string" && DIRECT_NETWORK_ERROR_LEVELS.has(level)) {
+      return true;
+    }
+    if (typeof code === "string" && DIRECT_NETWORK_ERROR_CODES.has(code)) {
+      return true;
+    }
+  }
+  const msg = errorText(error);
+  return (
+    /\b(?:ETIMEDOUT|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ECONNABORTED|EHOSTDOWN|ENOTFOUND|EAI_AGAIN)\b/i.test(
+      msg,
+    )
+    || /timed out while waiting for handshake|connect(?:ion)? timed out/i.test(msg)
+  );
+}
+
 function isAuthErrorObject(error: unknown): boolean {
   if (error && typeof error === "object") {
     const level = (error as { level?: unknown }).level;
@@ -222,8 +260,14 @@ export class Ssh2Client implements SshRemoteClient {
           ?? (isAuthFailure || isHandshakeError
             ? errorText(error)
             : proxyDetail ?? errorText(error));
-        // If ProxyCommand spawned cleanly and hit a transient network/dial timeout or EOF,
-        // avoid permanently downgrading this target to non-multiplexed OpenSSH CLI.
+        // Avoid falling back to non-multiplexed OpenSSH CLI on transient network / dial failures
+        // (both direct TCP/DNS/timeout errors and healthy-spawn ProxyCommand dial failures).
+        const isTransientDirectNetworkFailure =
+          !proxyHandle
+          && !isAuthFailure
+          && !isHandshakeError
+          && !verification
+          && (timedOut || isDirectNetworkErrorObject(error));
         const isTransientProxyDialFailure =
           Boolean(proxyHandle)
           && !proxyHadSpawnError
@@ -242,7 +286,7 @@ export class Ssh2Client implements SshRemoteClient {
             {
               cause: error,
               isAuthFailure,
-              noFallback: isTransientProxyDialFailure,
+              noFallback: isTransientDirectNetworkFailure || isTransientProxyDialFailure,
             },
           ),
         );

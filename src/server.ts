@@ -9,6 +9,7 @@ import {
   formatToolError,
   generateRequestId,
   MCP_REPO_URL,
+  normalizeErrorMessage,
 } from "./errors.js";
 import { BackgroundJobManager } from "./ops/background.js";
 import { editRemoteFile, readRemoteFile, writeRemoteFile } from "./ops/file-ops.js";
@@ -20,7 +21,7 @@ import {
 } from "./transport/pool.js";
 
 export const SERVER_NAME = "ssh-remote-mcp";
-export const SERVER_VERSION = "0.1.1";
+export const SERVER_VERSION = "0.1.2";
 
 export const MCP_INSTRUCTIONS = [
   "ssh-remote-mcp: Multi-host SSH MCP server for production Linux/Unix and Windows servers.",
@@ -225,8 +226,8 @@ export function createSshMcpServer(
     } catch (error) {
       collectTransientWarnings();
       const rawMessage = error instanceof Error ? error.message : String(error);
-      const safeMessage = pool.policyStore.redact(rawMessage);
       const category = classifyError(error);
+      const safeMessage = normalizeErrorMessage(category, pool.policyStore.redact(rawMessage));
       const formatted = formatToolError({
         tool: toolName,
         reqId,

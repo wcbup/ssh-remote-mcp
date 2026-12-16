@@ -1498,6 +1498,14 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     expect(records.some((r) => r.errorCategory === "TRANSPORT_LOST_IN_FLIGHT")).toBe(true);
     expect(records.some((r) => r.errorCategory === "POLICY_BLOCKED")).toBe(true);
     expect(records.some((r) => r.errorCategory === "CONFLICT")).toBe(true);
+    expect(
+      records.some(
+        (r) =>
+          r.tool === "ssh_upload"
+          && r.errorCategory === "CANCELLED"
+          && r.error === "Request cancelled by MCP client (AbortSignal triggered)",
+      ),
+    ).toBe(true);
     expect(records.some((r) => r.tool === "ssh_upload" && r.degraded === true)).toBe(true);
   }, 25_000);
 });

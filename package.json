@@ -1,6 +1,6 @@
 {
   "name": "ssh-remote-mcp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Production-grade SSH MCP server for coding agents: multi-host connection pool, Unix/Windows remote adapters, atomic file editing, streaming upload/download, and detached background jobs",
   "type": "module",
   "main": "./dist/index.js",

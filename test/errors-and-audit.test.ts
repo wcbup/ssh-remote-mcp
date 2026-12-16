@@ -7,6 +7,7 @@ import {
   classifyError,
   formatToolError,
   McpInternalError,
+  normalizeErrorMessage,
 } from "../src/errors.js";
 import { InFlightTransportError, Ssh2ConnectionError } from "../src/transport/types.js";
 
@@ -38,7 +39,14 @@ describe("error classification and formatting", () => {
     expect(classifyError(new Error("Transfer stalled with no progress for 60s (aborted cleanly)"))).toBe("REMOTE_ERROR");
     expect(classifyError(new Error("Transfer aborted: source file shrank or reached unexpected EOF during transfer"))).toBe("REMOTE_ERROR");
     expect(classifyError(new Error("SFTP operation 'rename' failed: Failure"))).toBe("REMOTE_ERROR");
-    expect(classifyError(new Error("aborted"))).toBe("REMOTE_ERROR");
+    expect(classifyError(new Error("aborted"))).toBe("CANCELLED");
+    expect(classifyError(new Error("cancelled"))).toBe("CANCELLED");
+    expect(
+      classifyError(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })),
+    ).toBe("CANCELLED");
+    expect(
+      classifyError(new Error("Request cancelled by MCP client (AbortSignal triggered)")),
+    ).toBe("CANCELLED");
     expect(classifyError(new Error("SSH command failed (1): Permission denied"))).toBe("REMOTE_ERROR");
     expect(
       classifyError(
@@ -83,6 +91,25 @@ describe("error classification and formatting", () => {
     });
     expect(remoteText).toBe("[REMOTE_ERROR] (tool: ssh_read, ref: req-def456) Remote file not found: /missing");
     expect(remoteText).not.toContain("internal bug");
+
+    const normalizedCancel = normalizeErrorMessage("CANCELLED", "aborted");
+    expect(normalizedCancel).toBe("Request cancelled by MCP client (AbortSignal triggered)");
+    expect(normalizeErrorMessage("CANCELLED", "cancelled")).toBe(
+      "Request cancelled by MCP client (AbortSignal triggered)",
+    );
+    expect(normalizeErrorMessage("CANCELLED", "Custom cancel reason")).toBe("Custom cancel reason");
+    expect(normalizeErrorMessage("REMOTE_ERROR", "aborted")).toBe("aborted");
+
+    const cancelText = formatToolError({
+      tool: "ssh_exec",
+      reqId: "req-7890ab",
+      category: "CANCELLED",
+      message: normalizedCancel,
+    });
+    expect(cancelText).toBe(
+      "[CANCELLED] (tool: ssh_exec, ref: req-7890ab) Request cancelled by MCP client (AbortSignal triggered)",
+    );
+    expect(cancelText).not.toContain("internal bug");
   });
 });
 
