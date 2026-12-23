@@ -1,13 +1,20 @@
+import { createHash } from "node:crypto";
 import type { RemoteAdapter, RemoteEnvironment, RemoteShell } from "../adapters/types.js";
 import { selectRemoteAdapter } from "../adapters/detect.js";
 import {
   PolicyStore,
   type EffectiveHostPolicy,
+  type EndpointIdentity,
   type ShellPreference,
   type TransportPreference,
 } from "../config/hosts-policy.js";
 import { parseSshTarget, type ParsedSshTarget } from "../config/target.js";
-import type { Ssh2ConfigResolverOptions } from "../config/ssh-config.js";
+import {
+  getSshConfigTreeStamp,
+  probeOpenSshTargetIdentity,
+  resolveSsh2Connection,
+  type Ssh2ConfigResolverOptions,
+} from "../config/ssh-config.js";
 import { createSshTransport, type TransportFactoryOptions } from "./factory.js";
 import type { SshClientOptions, SshRemoteClient, TransportKind } from "./types.js";
 
@@ -22,7 +29,7 @@ export interface PoolConnectionRequest {
 export interface PooledConnection {
   readonly key: string;
   readonly parsed: ParsedSshTarget;
-  readonly policy: EffectiveHostPolicy;
+  policy: EffectiveHostPolicy;
   readonly client: SshRemoteClient;
   readonly adapter: RemoteAdapter;
   readonly environment: RemoteEnvironment;
@@ -31,6 +38,11 @@ export interface PooledConnection {
   auditInitialWarningsLogged?: boolean;
   readonly connectedAt: number;
   lastUsedAt: number;
+  policyGeneration: number;
+  sshConfigTreeStamp: string;
+  policyConnectionDigest: string;
+  activeOps: number;
+  retired?: boolean;
 }
 
 export interface ConnectionSummary {
@@ -60,7 +72,10 @@ export interface ConnectionPoolOptions {
 export class ConnectionPool {
   readonly policyStore: PolicyStore;
   private readonly entries = new Map<string, PooledConnection>();
+  private readonly retiredEntries = new Set<PooledConnection>();
   private readonly connecting = new Map<string, Promise<PooledConnection>>();
+  private readonly reloadProbes = new Map<PooledConnection, Promise<boolean>>();
+  private readonly keyEpochs = new Map<string, number>();
   private readonly targetOverrides = new Map<
     string,
     { sshConfig?: string; transport?: TransportPreference; shell?: ShellPreference }
@@ -71,7 +86,7 @@ export class ConnectionPool {
     "preference" | "resolverOptions"
   >;
   private readonly baseResolverOptions: Omit<Ssh2ConfigResolverOptions, "credentialsFor">;
-  private readonly idleTimeoutMs: number;
+  private readonly fixedIdleTimeoutMs?: number;
   private readonly selectAdapterFn: typeof selectRemoteAdapter;
   private readonly idleTimer: ReturnType<typeof setInterval>;
   private disposed = false;
@@ -80,13 +95,123 @@ export class ConnectionPool {
     this.policyStore = options.policyStore ?? new PolicyStore();
     this.transportFactoryOptions = options.transportFactoryOptions ?? {};
     this.baseResolverOptions = options.resolverOptions ?? {};
-    this.idleTimeoutMs = options.idleTimeoutMs ?? this.policyStore.idleTimeoutMs;
+    this.fixedIdleTimeoutMs = options.idleTimeoutMs;
     this.selectAdapterFn = options.selectAdapter ?? selectRemoteAdapter;
 
+    const initialIdleMs = this.effectiveIdleTimeoutMs;
     this.idleTimer = setInterval(() => {
-      void this.evictIdle();
-    }, Math.min(60_000, Math.max(10_000, Math.floor(this.idleTimeoutMs / 3))));
+      void this.evictIdle().catch(() => {});
+    }, Math.min(60_000, Math.max(10_000, Math.floor(initialIdleMs / 3))));
     this.idleTimer.unref?.();
+  }
+
+  beginOperation(entry: PooledConnection): void {
+    entry.activeOps++;
+  }
+
+  releaseOperation(entry: PooledConnection): void {
+    entry.activeOps = Math.max(0, entry.activeOps - 1);
+    if (entry.retired && entry.activeOps === 0) {
+      this.retiredEntries.delete(entry);
+      void entry.client.dispose().catch(() => {});
+    }
+  }
+
+  private getEpoch(key: string): number {
+    return this.keyEpochs.get(key) ?? 0;
+  }
+
+  private bumpEpoch(key: string): number {
+    const next = this.getEpoch(key) + 1;
+    this.keyEpochs.set(key, next);
+    return next;
+  }
+
+  private get effectiveIdleTimeoutMs(): number {
+    return this.fixedIdleTimeoutMs ?? this.policyStore.idleTimeoutMs;
+  }
+
+  private assertEntryAllowed(parsed: ParsedSshTarget, client?: SshRemoteClient): void {
+    const hopIdentities = client?.resolvedIdentities ?? [];
+    for (const hop of hopIdentities) {
+      this.policyStore.assertHostAllowed(
+        hop.alias,
+        hop.host,
+        `${hop.username}@${hop.host}:${hop.port}`,
+      );
+    }
+    this.policyStore.assertHostAllowed(
+      parsed.raw,
+      parsed.host,
+      client?.resolvedHost,
+    );
+  }
+
+  private mergeTargetPolicy(
+    parsed: ParsedSshTarget,
+    prePolicy: EffectiveHostPolicy,
+    resolvedTarget?: EndpointIdentity,
+  ): EffectiveHostPolicy {
+    if (!resolvedTarget) return prePolicy;
+    const postPolicy = this.policyStore.getHostPolicy({
+      alias: parsed.raw,
+      username: resolvedTarget.username,
+      host: resolvedTarget.host,
+      port: resolvedTarget.port,
+    });
+    return {
+      ...prePolicy,
+      description: prePolicy.description ?? postPolicy.description,
+      readOnly: prePolicy.readOnly || postPolicy.readOnly,
+      socks5: prePolicy.socks5 ?? postPolicy.socks5,
+    };
+  }
+
+  private computePolicyConnectionDigest(
+    parsed: ParsedSshTarget,
+    policy: EffectiveHostPolicy,
+    effectiveTransport: TransportPreference,
+    effectiveShell: ShellPreference,
+    effectiveSshConfig: string | undefined,
+    resolvedIdentities?: readonly EndpointIdentity[],
+  ): string {
+    const identities: EndpointIdentity[] =
+      resolvedIdentities && resolvedIdentities.length > 0
+        ? [...resolvedIdentities]
+        : [
+            {
+              alias: parsed.raw,
+              username: parsed.username ?? "",
+              host: parsed.host,
+              port: parsed.port ?? 22,
+            },
+          ];
+    const hopRecords = identities.map((id) => {
+      const hopPolicy = this.policyStore.getHostPolicy(id);
+      const creds = this.policyStore.getCredentials(id);
+      return {
+        alias: id.alias ?? null,
+        host: id.host,
+        port: id.port,
+        username: id.username,
+        socks5: hopPolicy.socks5 ?? null,
+        password: creds.password ?? null,
+        passphrase: creds.passphrase ?? null,
+      };
+    });
+    return createHash("sha256")
+      .update(
+        JSON.stringify({
+          transport: effectiveTransport,
+          shell: effectiveShell,
+          sshConfig: effectiveSshConfig ?? null,
+          knownHostsFile: policy.knownHostsFile ?? null,
+          socks5: policy.socks5 ?? null,
+          connectTimeoutSeconds: policy.connectTimeoutSeconds,
+          hops: hopRecords,
+        }),
+      )
+      .digest("hex");
   }
 
   private buildPoolKey(parsed: ParsedSshTarget): string {
@@ -98,9 +223,17 @@ export class ConnectionPool {
   async acquire(request: PoolConnectionRequest): Promise<PooledConnection> {
     if (this.disposed) throw new Error("SSH connection pool is closed");
     const parsed = parseSshTarget(request.target);
-    this.policyStore.assertHostAllowed(parsed.raw, parsed.host);
-
     const key = this.buildPoolKey(parsed);
+    const preExisting = this.entries.get(key);
+    try {
+      this.assertEntryAllowed(parsed, preExisting?.client);
+    } catch (error) {
+      if (preExisting) {
+        await this.evictSpecificEntry(key, preExisting, true);
+      }
+      throw error;
+    }
+
     const hasExplicitOverride =
       request.transport !== undefined
       || request.shell !== undefined
@@ -114,47 +247,64 @@ export class ConnectionPool {
     }
     const savedOverride = this.targetOverrides.get(key);
 
-    const policy = this.policyStore.getHostPolicy({
+    const prePolicy = this.policyStore.getHostPolicy({
       alias: parsed.raw,
       username: parsed.username ?? "",
       host: parsed.host,
       port: parsed.port ?? 22,
     });
-    const effectiveTransport = request.transport ?? savedOverride?.transport ?? policy.transport;
-    const effectiveShell = request.shell ?? savedOverride?.shell ?? policy.shell;
-    const effectiveSshConfig = request.sshConfig ?? savedOverride?.sshConfig ?? policy.sshConfig;
+    const effectiveTransport = request.transport ?? savedOverride?.transport ?? prePolicy.transport;
+    const effectiveShell = request.shell ?? savedOverride?.shell ?? prePolicy.shell;
+    const effectiveSshConfig = request.sshConfig ?? savedOverride?.sshConfig ?? prePolicy.sshConfig;
 
     if (request.forceReconnect || hasExplicitOverride) {
       const existing = this.entries.get(key);
       if (
-        request.forceReconnect
-        || (existing && (
-          (request.sshConfig !== undefined && existing.client.options.configFile !== effectiveSshConfig)
+        existing
+        && (request.forceReconnect
+          || (request.sshConfig !== undefined && existing.client.options.configFile !== effectiveSshConfig)
           || (request.transport !== undefined && request.transport !== "auto" && existing.client.transport !== request.transport)
-          || (request.shell !== undefined && request.shell !== "auto" && existing.environment.shell !== request.shell)
-        ))
+          || (request.shell !== undefined && request.shell !== "auto" && existing.environment.shell !== request.shell))
       ) {
-        await this.disconnectByKey(key);
+        if (request.forceReconnect) this.bumpEpoch(key);
+        await this.evictSpecificEntry(key, existing, Boolean(request.forceReconnect));
       }
     }
 
     const existing = this.entries.get(key);
     if (existing) {
       if (existing.client.isConnected()) {
-        existing.lastUsedAt = Date.now();
-        return existing;
+        const resolvedTarget = existing.client.resolvedIdentities?.at(-1);
+        const mergedPolicy = this.mergeTargetPolicy(parsed, prePolicy, resolvedTarget);
+        existing.policy = mergedPolicy;
+
+        const shouldReconnect = await this.checkShouldReconnect(
+          existing,
+          parsed,
+          mergedPolicy,
+          effectiveTransport,
+          effectiveShell,
+          effectiveSshConfig,
+        );
+
+        if (!shouldReconnect) {
+          existing.lastUsedAt = Date.now();
+          return existing;
+        }
+        await this.evictSpecificEntry(key, existing, false);
+      } else {
+        await this.evictSpecificEntry(key, existing, true);
       }
-      // Dead persistent transport: clean up BEFORE establishing a fresh connection.
-      await this.disconnectByKey(key);
     }
 
     const inflight = this.connecting.get(key);
     if (inflight) return inflight;
 
+    const epochAtStart = this.getEpoch(key);
     const connectPromise = this.openEntry(
       key,
       parsed,
-      policy,
+      prePolicy,
       effectiveTransport,
       effectiveShell,
       effectiveSshConfig,
@@ -162,6 +312,10 @@ export class ConnectionPool {
     this.connecting.set(key, connectPromise);
     try {
       const entry = await connectPromise;
+      if (this.disposed || this.getEpoch(key) !== epochAtStart) {
+        await entry.client.dispose().catch(() => {});
+        throw new Error("SSH connection was closed while establishing session");
+      }
       this.entries.set(key, entry);
       return entry;
     } finally {
@@ -171,21 +325,120 @@ export class ConnectionPool {
     }
   }
 
+  private checkShouldReconnect(
+    existing: PooledConnection,
+    parsed: ParsedSshTarget,
+    mergedPolicy: EffectiveHostPolicy,
+    effectiveTransport: TransportPreference,
+    effectiveShell: ShellPreference,
+    effectiveSshConfig: string | undefined,
+  ): Promise<boolean> {
+    const currentGen = this.policyStore.generation;
+    const currentSshStamp = getSshConfigTreeStamp(
+      effectiveSshConfig,
+      this.baseResolverOptions.home,
+    );
+    if (
+      currentGen === existing.policyGeneration
+      && currentSshStamp === existing.sshConfigTreeStamp
+    ) {
+      return Promise.resolve(false);
+    }
+
+    const pending = this.reloadProbes.get(existing);
+    if (pending) return pending;
+
+    const probePromise = (async (): Promise<boolean> => {
+      if (currentGen !== existing.policyGeneration) {
+        const nextPolicyDigest = this.computePolicyConnectionDigest(
+          parsed,
+          mergedPolicy,
+          effectiveTransport,
+          effectiveShell,
+          effectiveSshConfig,
+          existing.client.resolvedIdentities,
+        );
+        if (nextPolicyDigest !== existing.policyConnectionDigest) {
+          return true;
+        }
+        existing.policyGeneration = currentGen;
+      }
+
+      if (currentSshStamp !== existing.sshConfigTreeStamp) {
+        if (existing.client.configFingerprint) {
+          const resolveFn =
+            this.transportFactoryOptions.ssh2Dependencies?.resolveConnection
+            ?? resolveSsh2Connection;
+          try {
+            const probed = await resolveFn(
+              {
+                target: parsed.destination,
+                alias: parsed.raw,
+                port: parsed.port,
+                configFile: effectiveSshConfig,
+                connectTimeoutSeconds: mergedPolicy.connectTimeoutSeconds,
+                knownHostsFile: mergedPolicy.knownHostsFile,
+                socks5: mergedPolicy.socks5,
+              },
+              {
+                ...this.baseResolverOptions,
+                policyFor: (endpoint) => {
+                  this.policyStore.assertHostAllowed(
+                    endpoint.alias,
+                    endpoint.host,
+                    `${endpoint.username}@${endpoint.host}:${endpoint.port}`,
+                  );
+                  return this.policyStore.getHostPolicy(endpoint);
+                },
+                credentialsFor: (endpoint) => {
+                  this.policyStore.assertHostAllowed(
+                    endpoint.alias,
+                    endpoint.host,
+                    `${endpoint.username}@${endpoint.host}:${endpoint.port}`,
+                  );
+                  return this.policyStore.getCredentials(endpoint);
+                },
+              },
+            );
+            if (probed.configFingerprint !== existing.client.configFingerprint) {
+              return true;
+            }
+            existing.sshConfigTreeStamp = currentSshStamp;
+          } catch {
+            return true;
+          }
+        } else {
+          return true;
+        }
+      }
+      return false;
+    })().finally(() => {
+      this.reloadProbes.delete(existing);
+    });
+
+    this.reloadProbes.set(existing, probePromise);
+    return probePromise;
+  }
+
   private async openEntry(
     key: string,
     parsed: ParsedSshTarget,
-    policy: EffectiveHostPolicy,
+    prePolicy: EffectiveHostPolicy,
     transportPref: TransportPreference,
     shellPref: ShellPreference,
     sshConfig: string | undefined,
   ): Promise<PooledConnection> {
+    const policyGeneration = this.policyStore.generation;
+    const sshConfigTreeStamp = getSshConfigTreeStamp(sshConfig, this.baseResolverOptions.home);
+
     const clientOptions: SshClientOptions = {
       target: parsed.destination,
       alias: parsed.raw,
       port: parsed.port,
       configFile: sshConfig,
-      connectTimeoutSeconds: policy.connectTimeoutSeconds,
-      knownHostsFile: policy.knownHostsFile,
+      connectTimeoutSeconds: prePolicy.connectTimeoutSeconds,
+      knownHostsFile: prePolicy.knownHostsFile,
+      socks5: prePolicy.socks5,
     };
 
     const client = createSshTransport(clientOptions, {
@@ -193,15 +446,82 @@ export class ConnectionPool {
       preference: transportPref,
       resolverOptions: {
         ...this.baseResolverOptions,
+        policyFor: (endpoint) => {
+          this.policyStore.assertHostAllowed(
+            endpoint.alias,
+            endpoint.host,
+            `${endpoint.username}@${endpoint.host}:${endpoint.port}`,
+          );
+          return this.policyStore.getHostPolicy(endpoint);
+        },
         credentialsFor: (endpoint) => {
-          this.policyStore.assertHostAllowed(endpoint.alias ?? endpoint.host, endpoint.host);
+          this.policyStore.assertHostAllowed(
+            endpoint.alias,
+            endpoint.host,
+            `${endpoint.username}@${endpoint.host}:${endpoint.port}`,
+          );
           return this.policyStore.getCredentials(endpoint);
         },
       },
     });
 
     try {
+      let openSshProbedIdentity: EndpointIdentity | undefined;
+      if (transportPref === "openssh" && !this.transportFactoryOptions.createOpenSsh) {
+        openSshProbedIdentity = await probeOpenSshTargetIdentity(
+          clientOptions,
+          this.baseResolverOptions,
+        );
+        if (openSshProbedIdentity) {
+          this.policyStore.assertHostAllowed(
+            parsed.raw,
+            parsed.host,
+            openSshProbedIdentity.host,
+            `${openSshProbedIdentity.username}@${openSshProbedIdentity.host}:${openSshProbedIdentity.port}`,
+          );
+        }
+      }
+
       await client.connect();
+
+      if (client.transport === "openssh" && !openSshProbedIdentity && !this.transportFactoryOptions.createOpenSsh) {
+        openSshProbedIdentity = await probeOpenSshTargetIdentity(
+          clientOptions,
+          this.baseResolverOptions,
+        );
+        if (openSshProbedIdentity) {
+          this.policyStore.assertHostAllowed(
+            parsed.raw,
+            parsed.host,
+            openSshProbedIdentity.host,
+            `${openSshProbedIdentity.username}@${openSshProbedIdentity.host}:${openSshProbedIdentity.port}`,
+          );
+        }
+      }
+
+      const resolvedIdentities =
+        client.resolvedIdentities
+        ?? (openSshProbedIdentity ? [openSshProbedIdentity] : undefined);
+      const effectivePolicy = this.mergeTargetPolicy(
+        parsed,
+        prePolicy,
+        resolvedIdentities?.at(-1),
+      );
+      if (client.transport === "openssh" && effectivePolicy.socks5) {
+        throw new Error(
+          "SOCKS5 host policy ('socks5') requires transport 'ssh2' (OpenSSH CLI fallback would bypass policy-level socks5)",
+        );
+      }
+
+      const policyConnectionDigest = this.computePolicyConnectionDigest(
+        parsed,
+        effectivePolicy,
+        transportPref,
+        shellPref,
+        sshConfig,
+        resolvedIdentities,
+      );
+
       const selected = await this.selectAdapterFn(client, { preference: shellPref });
       const warnings = [
         ...(client.compatibilityWarnings ?? []),
@@ -215,13 +535,17 @@ export class ConnectionPool {
       const entry: PooledConnection = {
         key,
         parsed,
-        policy,
+        policy: effectivePolicy,
         client,
         adapter: selected.adapter,
         environment: selected.environment,
         warnings,
         connectedAt: now,
         lastUsedAt: now,
+        policyGeneration,
+        sshConfigTreeStamp,
+        policyConnectionDigest,
+        activeOps: 0,
       };
 
       // Evict from pool automatically when a persistent transport unexpectedly closes.
@@ -280,6 +604,8 @@ export class ConnectionPool {
     const parsed = parseSshTarget(target);
     const dest = this.buildPoolKey(parsed);
     this.targetOverrides.delete(dest);
+    this.bumpEpoch(dest);
+    const hadInflight = this.connecting.has(dest);
     const matchingKeys: string[] = [];
     for (const [key, entry] of this.entries) {
       if (key === dest || entry.parsed.raw === parsed.raw) {
@@ -287,23 +613,47 @@ export class ConnectionPool {
       }
     }
     for (const key of matchingKeys) {
-      await this.disconnectByKey(key);
+      if (key !== dest) this.bumpEpoch(key);
+      await this.disconnectByKey(key, true);
     }
-    return matchingKeys.length;
+    return matchingKeys.length + (hadInflight && matchingKeys.length === 0 ? 1 : 0);
   }
 
   async disconnectAll(): Promise<number> {
     this.targetOverrides.clear();
-    const keys = [...this.entries.keys()];
-    await Promise.all(keys.map((key) => this.disconnectByKey(key)));
-    return keys.length;
+    const allKeys = new Set<string>([...this.entries.keys(), ...this.connecting.keys()]);
+    for (const key of allKeys) {
+      this.bumpEpoch(key);
+    }
+    const entryKeys = [...this.entries.keys()];
+    const retired = [...this.retiredEntries];
+    this.retiredEntries.clear();
+    await Promise.all([
+      ...entryKeys.map((key) => this.disconnectByKey(key, true)),
+      ...retired.map((entry) => entry.client.dispose().catch(() => {})),
+    ]);
+    return allKeys.size;
   }
 
-  private async disconnectByKey(key: string): Promise<void> {
+  private async evictSpecificEntry(
+    key: string,
+    expected: PooledConnection,
+    forceImmediate: boolean,
+  ): Promise<void> {
+    if (this.entries.get(key) !== expected) return;
+    this.entries.delete(key);
+    if (!forceImmediate && expected.activeOps > 0) {
+      expected.retired = true;
+      this.retiredEntries.add(expected);
+      return;
+    }
+    await expected.client.dispose().catch(() => {});
+  }
+
+  private async disconnectByKey(key: string, forceImmediate = true): Promise<void> {
     const entry = this.entries.get(key);
     if (!entry) return;
-    this.entries.delete(key);
-    await entry.client.dispose().catch(() => {});
+    await this.evictSpecificEntry(key, entry, forceImmediate);
   }
 
   listConnections(): ConnectionSummary[] {
@@ -328,9 +678,12 @@ export class ConnectionPool {
 
   private async evictIdle(): Promise<void> {
     const now = Date.now();
+    const idleMs = this.effectiveIdleTimeoutMs;
     for (const [key, entry] of this.entries) {
-      if (now - entry.lastUsedAt >= this.idleTimeoutMs || !entry.client.isConnected()) {
-        await this.disconnectByKey(key);
+      if (!entry.client.isConnected()) {
+        await this.evictSpecificEntry(key, entry, true);
+      } else if (entry.activeOps === 0 && now - entry.lastUsedAt >= idleMs) {
+        await this.evictSpecificEntry(key, entry, true);
       }
     }
   }

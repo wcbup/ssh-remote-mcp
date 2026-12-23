@@ -14,7 +14,8 @@ Connects your coding agent to multiple remote **Linux/Unix** (Bash, Zsh, POSIX `
 - **Zero hidden `cwd` state**: File tools require explicit absolute or `~` paths; `ssh_exec` and `ssh_bg_start` require explicit `cwd` (use `"~"` for system-wide commands) and abort cleanly if `cwd` does not exist.
 - **Production file safety**: Atomic same-directory temp-file writes, `overwrite: false` by default, CRLF/LF & permission preservation, `ssh_edit` with `expected_sha256` optimistic lock and `dry_run` unified diff preview, binary detection, and remote line-range slicing for large files (>2 MiB).
 - **High-throughput SFTP upload / download**: Direct local disk ↔ remote disk transfers (never touches LLM context) using pipelined `ssh2` `fastPut` / `fastGet` (32 concurrent 32 KiB chunks), 60-second inactivity/stall watchdog (no arbitrary wall-clock cap on healthy large transfers), MCP `notifications/progress` streaming, clean `AbortSignal` cancellation with temp-file cleanup, automatic SSH pipe fallback for hosts without `sftp-server`, recursive directories with `exclude`, path-traversal protection, and SHA-256 verification.
-- **Dual transport engine**: Persistent `ssh2` primary (resolving `~/.ssh/config` via `ssh -G`, multi-hop `ProxyJump`, native `ProxyCommand` tunneling such as Cloudflare Tunnel `cloudflared` / AWS SSM / `nc` with full connection multiplexing & SFTP even on Windows, strict `known_hosts`, OpenSSH Agent, encrypted key passphrases, and local password credentials) with automatic OpenSSH CLI fallback for `CertificateFile`, `ProxyUseFdpass`, hardware keys, etc.
+- **Dual transport engine**: Persistent `ssh2` primary (resolving `~/.ssh/config` via `ssh -G`, recursive multi-hop `ProxyJump` chains, zero-subprocess native SOCKS5 tunneling plus `ProxyCommand` tunneling such as Cloudflare Tunnel `cloudflared` / AWS SSM / `nc` with full connection multiplexing & SFTP even on Windows, `StrictHostKeyChecking` including `accept-new`, OpenSSH Agent, encrypted key passphrases, and local password credentials) with automatic OpenSSH CLI fallback for `CertificateFile`, `ProxyUseFdpass`, hardware keys, etc.
+- **Zero-restart hot-reload**: Edits to `~/.ssh/config`, `hosts.json` (supporting exact aliases and `*` / `?` wildcards), and `secrets.json` take effect automatically on the next tool call without restarting the MCP server or dropping unaffected connections.
 - **Detached remote background jobs**: Survive SSH disconnects (`setsid` on Unix, hidden detached PowerShell on Windows), support incremental log tailing (`byte_offset`), and terminate the full remote process group / process tree cleanly.
 - **Zero-LLM-secret policy, error diagnostics & audit log**: Passwords and passphrases live strictly in local config/env vars (never in MCP tool parameters), optional per-host `readOnly: true` / `allowHosts` / `denyHosts`, structured error categories (`VALIDATION_ERROR`, `POLICY_BLOCKED`, `CONFLICT`, `AUTH_OR_HOSTKEY_ERROR`, `TRANSPORT_LOST_IN_FLIGHT`, `REMOTE_ERROR`, `MCP_INTERNAL_ERROR`) with `req-xxxxxx` correlation IDs, safe single-retry pre-flight reconnect on stale half-open sockets, and rotating redacted JSONL audit logs (10 MiB rotation).
 
@@ -110,7 +111,7 @@ Then point your MCP client to the compiled entry point:
 
 Any host alias configured in `~/.ssh/config` (including `Include`, `Match`, `Port`, `IdentityFile`, `ProxyJump`, and `ProxyCommand` such as `cloudflared access ssh`) works out of the box over a single persistent multiplexed `ssh2` connection. On Windows, the OpenSSH Authentication Agent (`\\.\pipe\openssh-ssh-agent`) is used automatically when running.
 
-> **Host key verification is strict by default.** Before connecting to a new server, connect once manually with `ssh <target>` to verify its fingerprint and record it in `known_hosts`.
+> **Host key verification is strict by default.** Before connecting to a new server, either connect once manually with `ssh <target>` to verify its fingerprint, or configure `StrictHostKeyChecking accept-new` in `~/.ssh/config` to enroll brand-new host keys on first connection while still rejecting subsequent key changes.
 
 ### 2. Passwords, Encrypted Key Passphrases & Production Guardrails (`hosts.json` / `secrets.json`)
 
@@ -141,6 +142,11 @@ Override with `SSH_REMOTE_MCP_CONFIG`. See [hosts.example.json](./hosts.example.
     "cert-auth-host": {
       "description": "Uses OpenSSH CertificateFile / hardware security key",
       "transport": "openssh"
+    },
+    "10.144.144.*": {
+      "description": "Wildcard policy for overlay/jumpbox subnet via native SOCKS5",
+      "socks5": "127.0.0.1:10808",
+      "connectTimeoutSeconds": 20
     }
   }
 }

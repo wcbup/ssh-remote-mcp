@@ -1,5 +1,5 @@
 import type { SFTPWrapper } from "ssh2";
-import type { TransportPreference } from "../config/hosts-policy.js";
+import type { EndpointIdentity, TransportPreference } from "../config/hosts-policy.js";
 import type { Ssh2ConfigResolverOptions } from "../config/ssh-config.js";
 import { OpenSshClient } from "./openssh-client.js";
 import { Ssh2Client, type Ssh2ClientDependencies } from "./ssh2-client.js";
@@ -32,7 +32,7 @@ function boundedReason(error: unknown): string {
 function shouldFallbackFromSsh2(error: unknown): boolean {
   if (error instanceof Ssh2CompatibilityError) {
     // Do NOT weaken security by falling back on unknown/revoked host keys.
-    const blockedReasons = new Set(["unknown host key", "revoked host key"]);
+    const blockedReasons = new Set(["unknown host key", "revoked host key", "ProxyJump cycle"]);
     if (error.unsupported.some((u) => blockedReasons.has(u))) {
       return false;
     }
@@ -86,6 +86,23 @@ class AutoFallbackSshClient implements SshRemoteClient {
     return this.delegate.compatibilityWarnings;
   }
 
+  get configFingerprint(): string | undefined {
+    return this.delegate.configFingerprint;
+  }
+
+  get resolvedHost(): string | undefined {
+    return this.delegate.resolvedHost;
+  }
+
+  get resolvedIdentities(): readonly EndpointIdentity[] | undefined {
+    return this.delegate.resolvedIdentities;
+  }
+
+  private isSocks5Mandated(selected: SshRemoteClient): boolean {
+    if (selected.options.socks5) return true;
+    return selected instanceof Ssh2Client && selected.usedSocks5;
+  }
+
   isConnected(): boolean {
     return !this.disposed && this.delegate.isConnected();
   }
@@ -116,7 +133,9 @@ class AutoFallbackSshClient implements SshRemoteClient {
       await selected.connect();
       this.established = true;
     } catch (error) {
-      if (this.established || !shouldFallbackFromSsh2(error)) throw error;
+      if (this.established || !shouldFallbackFromSsh2(error) || this.isSocks5Mandated(selected)) {
+        throw error;
+      }
       await this.switchToFallback(error);
       try {
         await this.delegate.connect();
@@ -142,7 +161,9 @@ class AutoFallbackSshClient implements SshRemoteClient {
         await this.fallbackPromise?.catch(() => {});
         return this.delegate.run(command, options);
       }
-      if (this.established || !shouldFallbackFromSsh2(error)) throw error;
+      if (this.established || !shouldFallbackFromSsh2(error) || this.isSocks5Mandated(selected)) {
+        throw error;
+      }
       await this.switchToFallback(error);
       try {
         const result = await this.delegate.run(command, options);
@@ -218,6 +239,11 @@ export function createSshTransport(
   }
 
   if (preference === "openssh") {
+    if (options.socks5) {
+      throw new Error(
+        "SOCKS5 host policy ('socks5') requires transport 'ssh2' or 'auto' (OpenSSH CLI transport does not support policy-level socks5; configure ProxyCommand in ~/.ssh/config instead)",
+      );
+    }
     return makeOpenSsh(options);
   }
 

@@ -70,7 +70,7 @@ export function classifyError(error: unknown): ErrorCategory {
 
   // Validation / malformed input arguments
   if (
-    /SSH target cannot|Invalid SSH target|Invalid port|Malformed bracketed|IPv6 addresses in SSH target|Relative .* is not allowed|Drive-relative Windows paths|Remote ~user paths|Device\/extended Windows paths|cannot contain (?:whitespace|NUL|control)|Invalid Unix octal mode|edits array must|old_text cannot be empty|Pass recursive=true|Provide the full destination file path|Local path cannot be empty|Refusing to upload symlink directly|only support TERM or KILL|Path traversal segment blocked|Absolute path blocked|Destination escapes local root|Unsafe remote relative path/i.test(
+    /SSH target cannot|Invalid SSH target|Invalid port|Invalid SOCKS5|Invalid percent-encoding in SOCKS5|SOCKS5 (?:username|password|destination|host policy)|Malformed bracketed|IPv6 addresses in SSH target|Relative .* is not allowed|Drive-relative Windows paths|Remote ~user paths|Device\/extended Windows paths|cannot contain (?:whitespace|NUL|control)|Invalid Unix octal mode|edits array must|old_text cannot be empty|Pass recursive=true|Provide the full destination file path|Local path cannot be empty|Refusing to upload symlink directly|only support TERM or KILL|Path traversal segment blocked|Absolute path blocked|Destination escapes local root|Unsafe remote relative path/i.test(
       msg,
     )
   ) {
@@ -80,7 +80,7 @@ export function classifyError(error: unknown): ErrorCategory {
   // Auth, host key verification, or local credential configuration
   if (
     (error instanceof Ssh2ConnectionError && error.isAuthFailure)
-    || /known_hosts|@revoked|@cert-authority|host key|authentication (?:failed|is unavailable)|all configured authentication methods failed|overly permissive permissions|bad (?:owner or )?permissions|unprotected private key|Environment variable .* referenced by .* is not set|Failed to parse (?:hosts config|secrets file)/i.test(
+    || /known_hosts|@revoked|@cert-authority|host key|authentication (?:failed|is unavailable)|all configured authentication methods failed|overly permissive permissions|bad (?:owner or )?permissions|unprotected private key|Environment variable .* referenced by .* is not set|Invalid empty env: reference|Failed to parse (?:hosts config|secrets file)|(?:Hosts config|Secrets file) .* (?:must be a JSON object|was not found|was removed after policies were loaded)/i.test(
       msg,
     )
   ) {
@@ -100,7 +100,7 @@ export function classifyError(error: unknown): ErrorCategory {
     error instanceof Ssh2ConnectionError
     || error instanceof Ssh2CompatibilityError
     || error instanceof SftpUnavailableError
-    || /(?:Remote |Local )?(?:file|path|directory) not found|File not found|Path not found|Directory not found|Parent directory does not exist|is a directory|Not a directory|appears to be binary|Refusing to text-edit binary|Remote cwd does not exist|timed out|timeout:\d|Transfer stalled|Transfer aborted:|SFTP (?:operation|transfer) .* failed|SFTP session startup timed out|No such file|No response from server|Connection lost|Unknown background job_id|Permission denied|Access to the path .* is denied|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ENOSPC|EACCES|EPERM|EBUSY|ENOENT|EISDIR|EROFS|Could not detect a supported remote shell|SSH connection failed|SSH transport failed|SSH client is closed|SSH command failed/i.test(
+    || /(?:Remote |Local )?(?:file|path|directory) not found|File not found|Path not found|Directory not found|Parent directory does not exist|is a directory|Not a directory|appears to be binary|Refusing to text-edit binary|Remote cwd does not exist|timed out|timeout:\d|Transfer stalled|Transfer aborted:|SFTP (?:operation|transfer) .* failed|SFTP session startup timed out|SOCKS5 (?:proxy|connection)|ProxyJump cycle detected|No such file|No response from server|Connection lost|Unknown background job_id|Permission denied|Access to the path .* is denied|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ENOSPC|EACCES|EPERM|EBUSY|ENOENT|EISDIR|EROFS|Could not detect a supported remote shell|SSH connection failed|SSH transport failed|SSH client is closed|SSH command failed/i.test(
       msg,
     )
   ) {

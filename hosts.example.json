@@ -19,6 +19,11 @@
     "cert-host-example": {
       "description": "Host using OpenSSH CertificateFile / hardware security key",
       "transport": "openssh"
+    },
+    "10.144.144.*": {
+      "description": "Overlay / internal subnet dialed directly via local SOCKS5 proxy",
+      "socks5": "127.0.0.1:10808",
+      "connectTimeoutSeconds": 20
     }
   }
 }

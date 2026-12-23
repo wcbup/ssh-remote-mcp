@@ -22,19 +22,19 @@ export interface AuditRecord {
 const DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024; // 10 MiB
 
 export class AuditLogger {
-  private readonly filePath?: string;
+  private readonly filePathResolver: () => string | undefined;
   private readonly redactFn: (text: string) => string;
   private readonly maxBytes: number;
-  private dirEnsured = false;
+  private ensuredDir?: string;
   private writeWarned = false;
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(
-    filePath: string | undefined,
+    filePath: string | undefined | (() => string | undefined),
     redactFn: (text: string) => string = (t) => t,
     options: { maxBytes?: number } = {},
   ) {
-    this.filePath = filePath;
+    this.filePathResolver = typeof filePath === "function" ? filePath : () => filePath;
     this.redactFn = redactFn;
     this.maxBytes = options.maxBytes ?? DEFAULT_MAX_LOG_BYTES;
   }
@@ -61,23 +61,24 @@ export class AuditLogger {
     return value;
   }
 
-  private rotateIfNeeded(): void {
-    if (!this.filePath || this.maxBytes <= 0) return;
+  private rotateIfNeeded(targetPath: string): void {
+    if (!targetPath || this.maxBytes <= 0) return;
     try {
-      const st = statSync(this.filePath);
+      const st = statSync(targetPath);
       if (st.size < this.maxBytes) return;
-      const backup = `${this.filePath}.1`;
+      const backup = `${targetPath}.1`;
       try {
         unlinkSync(backup);
       } catch {}
-      renameSync(this.filePath, backup);
+      renameSync(targetPath, backup);
     } catch {
       // File does not exist yet or cannot be rotated; proceed with append.
     }
   }
 
   log(entry: Omit<AuditRecord, "timestamp">): void {
-    if (!this.filePath) return;
+    const targetPath = this.filePathResolver();
+    if (!targetPath) return;
     const warnings = entry.warnings
       ?.filter((w) => Boolean(w && w.trim()))
       .map((w) => this.redactFn(w).slice(0, 400));
@@ -100,10 +101,11 @@ export class AuditLogger {
       error: entry.error ? this.redactFn(entry.error).slice(0, 800) : undefined,
     };
 
+    const targetDir = dirname(targetPath);
     try {
-      if (!this.dirEnsured) {
-        mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-        this.dirEnsured = true;
+      if (this.ensuredDir !== targetDir) {
+        mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+        this.ensuredDir = targetDir;
       }
     } catch (err) {
       this.warnOnce(err);
@@ -111,10 +113,9 @@ export class AuditLogger {
     }
 
     const line = `${JSON.stringify(record)}\n`;
-    const targetPath = this.filePath;
     this.writeQueue = this.writeQueue
       .then(async () => {
-        this.rotateIfNeeded();
+        this.rotateIfNeeded(targetPath);
         await appendFile(targetPath, line, { encoding: "utf8", mode: 0o600 });
       })
       .catch((err) => this.warnOnce(err));

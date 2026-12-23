@@ -1,5 +1,5 @@
 import type { SFTPWrapper } from "ssh2";
-import type { TransportPreference } from "../config/hosts-policy.js";
+import type { EndpointIdentity, TransportPreference } from "../config/hosts-policy.js";
 
 export type TransportKind = Exclude<TransportPreference, "auto">;
 
@@ -27,6 +27,8 @@ export interface SshClientOptions {
   connectTimeoutSeconds?: number;
   /** Optional known_hosts file override (primarily for tests / host policy). */
   knownHostsFile?: string;
+  /** Optional SOCKS5 proxy for the outermost SSH connection (e.g. "127.0.0.1:10808" or "socks5://..."). */
+  socks5?: string;
   /** OpenSSH multiplexing flag (true on POSIX, false on Win32). */
   multiplex?: boolean;
   /** Managed ControlMaster socket path on POSIX. */
@@ -67,6 +69,12 @@ export interface SshRemoteClient extends SshExecutor {
   readonly reusesConnection: boolean;
   readonly fallbackReason?: string;
   readonly compatibilityWarnings?: readonly string[];
+  /** Effective connection/config fingerprint when established (used for zero-restart config change detection). */
+  readonly configFingerprint?: string;
+  /** Resolved endpoint hostname/IP once connected (used for dynamic denyHosts re-validation). */
+  readonly resolvedHost?: string;
+  /** All resolved hop identities (ProxyJump chain + final target) for policy & credential tracking. */
+  readonly resolvedIdentities?: readonly EndpointIdentity[];
   /** True while a persistent transport is known-alive. */
   isConnected(): boolean;
   /** Explicitly establish the underlying connection/handshake if persistent. */

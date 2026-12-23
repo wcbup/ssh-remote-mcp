@@ -1,3 +1,4 @@
+import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import ssh2, {
   type Client as RawSsh2Client,
@@ -11,7 +12,9 @@ import {
   type Ssh2ConfigResolverOptions,
 } from "../config/ssh-config.js";
 import { SshCompletionFrameFilter } from "./completion.js";
+import type { EndpointIdentity } from "../config/hosts-policy.js";
 import { spawnProxyCommand, type ProxyCommandHandle } from "./proxy-command.js";
+import { clearSocksIdleErrorGuard, connectSocks5 } from "./socks5.js";
 import {
   InFlightTransportError,
   SftpUnavailableError,
@@ -121,6 +124,7 @@ export class Ssh2Client implements SshRemoteClient {
   private readonly channels = new Set<ClientChannel>();
   private readonly tunnelChannels = new Set<ClientChannel>();
   private readonly proxyHandles = new Set<ProxyCommandHandle>();
+  private readonly socksSockets = new Set<Socket>();
   private readonly connectionClients = new Set<RawSsh2Client>();
   private readonly connectingClients = new Set<RawSsh2Client>();
   private readonly channelWaiters: ChannelWaiter[] = [];
@@ -134,6 +138,9 @@ export class Ssh2Client implements SshRemoteClient {
   private preFlightRetrying = false;
   private pendingPreFlightOpens = 0;
   private resolvedMeta?: { hostLabel: string; host: string; port: number; username: string };
+  private _resolvedIdentities: readonly EndpointIdentity[] = [];
+  private _configFingerprint?: string;
+  private _usedSocks5 = false;
   private disposed = false;
 
   constructor(options: SshClientOptions, dependencies: Ssh2ClientDependencies = {}) {
@@ -157,6 +164,22 @@ export class Ssh2Client implements SshRemoteClient {
 
   get compatibilityWarnings(): readonly string[] {
     return this.warningList;
+  }
+
+  get configFingerprint(): string | undefined {
+    return this._configFingerprint;
+  }
+
+  get resolvedHost(): string | undefined {
+    return this.resolvedMeta?.host;
+  }
+
+  get resolvedIdentities(): readonly EndpointIdentity[] {
+    return this._resolvedIdentities;
+  }
+
+  get usedSocks5(): boolean {
+    return this._usedSocks5;
   }
 
   get resolvedEndpoint(): Readonly<{ hostLabel: string; host: string; port: number; username: string }> | undefined {
@@ -209,6 +232,12 @@ export class Ssh2Client implements SshRemoteClient {
       } catch {}
     }
     this.proxyHandles.clear();
+    for (const sock of this.socksSockets) {
+      try {
+        sock.destroy();
+      } catch {}
+    }
+    this.socksSockets.clear();
     for (const client of clients) {
       if (client === source) continue;
       try {
@@ -317,6 +346,23 @@ export class Ssh2Client implements SshRemoteClient {
 
       client.on("error", onError);
       client.on("close", onClose);
+      client.once("handshake", () => {
+        if (settled) return;
+        if (this.disposed) {
+          rejectSetup(new Error("SSH client is closed"));
+          return;
+        }
+        const commitKeySync = endpoint.verification.commitAcceptedHostKeySync;
+        if (commitKeySync) {
+          try {
+            const note = commitKeySync();
+            if (note) this.warningList.push(note);
+          } catch (err) {
+            endpoint.verification.rejection = errorText(err);
+            rejectSetup(err);
+          }
+        }
+      });
       client.once("ready", () => {
         if (settled) return;
         if (this.disposed) {
@@ -342,6 +388,9 @@ export class Ssh2Client implements SshRemoteClient {
 
       try {
         client.connect(socket ? { ...endpoint.config, sock: socket } : endpoint.config);
+        if (socket && "setNoDelay" in socket) {
+          clearSocksIdleErrorGuard(socket as Socket);
+        }
       } catch (error) {
         rejectSetup(error);
       }
@@ -405,8 +454,18 @@ export class Ssh2Client implements SshRemoteClient {
 
   private async openConnection(): Promise<RawSsh2Client> {
     let resolved: ResolvedSsh2Connection;
+    const wrappedResolverOptions: Ssh2ConfigResolverOptions = {
+      ...this.resolverOptions,
+      policyFor: this.resolverOptions.policyFor
+        ? (endpoint) => {
+            const pol = this.resolverOptions.policyFor!(endpoint);
+            if (pol?.socks5) this._usedSocks5 = true;
+            return pol;
+          }
+        : undefined,
+    };
     try {
-      resolved = await this.resolveConnection(this.options, this.resolverOptions);
+      resolved = await this.resolveConnection(this.options, wrappedResolverOptions);
     } catch (error) {
       if (error instanceof Error) throw error;
       throw new Ssh2ConnectionError(`Could not resolve ssh2 configuration: ${String(error)}`);
@@ -426,6 +485,9 @@ export class Ssh2Client implements SshRemoteClient {
       port: resolved.port,
       username: resolved.username,
     };
+    this._resolvedIdentities = resolved.resolvedIdentities ?? [resolved.identity];
+    this._configFingerprint = resolved.configFingerprint;
+    this._usedSocks5 = Boolean((jumps[0] ?? resolved).socks5);
 
     const endpoints: ResolvedSsh2Endpoint[] = [...jumps, resolved];
     const clients: RawSsh2Client[] = [];
@@ -434,7 +496,28 @@ export class Ssh2Client implements SshRemoteClient {
       for (let index = 0; index < endpoints.length; index++) {
         const endpoint = endpoints[index]!;
         let proxyHandle: ProxyCommandHandle | undefined;
-        if (index === 0 && endpoint.proxyCommand) {
+        if (index === 0 && endpoint.socks5) {
+          try {
+            const socksSocket = await connectSocks5({
+              proxy: endpoint.socks5,
+              dstHost: endpoint.host,
+              dstPort: endpoint.port,
+              timeoutMs: Math.max(1_000, endpoint.config.readyTimeout ?? 10_000),
+            });
+            if (this.disposed) {
+              socksSocket.destroy();
+              throw new Error("SSH client is closed");
+            }
+            this.socksSockets.add(socksSocket);
+            socket = socksSocket;
+          } catch (error) {
+            if (this.disposed) throw error;
+            throw new Ssh2ConnectionError(
+              `ssh2 connection to ${endpoint.hostLabel} failed: ${errorText(error)}`,
+              { cause: error, noFallback: true },
+            );
+          }
+        } else if (index === 0 && endpoint.proxyCommand) {
           try {
             proxyHandle = spawnProxyCommand(endpoint.proxyCommand, {
               platform: this.resolverOptions.platform,
@@ -1144,10 +1227,17 @@ export class Ssh2Client implements SshRemoteClient {
     this.tunnelChannels.clear();
     const proxiesToClose = [...this.proxyHandles];
     this.proxyHandles.clear();
+    const socksToClose = [...this.socksSockets];
+    this.socksSockets.clear();
     if (clients.length === 0) {
       for (const proxy of proxiesToClose) {
         try {
           proxy.close();
+        } catch {}
+      }
+      for (const sock of socksToClose) {
+        try {
+          sock.destroy();
         } catch {}
       }
       return;
@@ -1163,6 +1253,11 @@ export class Ssh2Client implements SshRemoteClient {
         for (const proxy of proxiesToClose) {
           try {
             proxy.close();
+          } catch {}
+        }
+        for (const sock of socksToClose) {
+          try {
+            sock.destroy();
           } catch {}
         }
         resolvePromise();

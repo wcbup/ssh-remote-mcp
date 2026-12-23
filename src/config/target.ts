@@ -122,6 +122,11 @@ export function parseSshTarget(input: string): ParsedSshTarget {
   }
 
   assertSafeIdentifier("SSH host", host);
+  if (/[*?,]/.test(host)) {
+    throw new Error(
+      `Invalid SSH target ${JSON.stringify(raw)}: host cannot contain wildcard or comma characters`,
+    );
+  }
   const destination = username ? `${username}@${host}` : host;
 
   return {

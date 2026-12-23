@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { getCiphers } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createHash, createHmac, getCiphers, randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -15,10 +15,16 @@ import ssh2, {
   type ServerHostKeyAlgorithm,
 } from "ssh2";
 import {
+  type EffectiveHostPolicy,
   type EndpointIdentity,
   type ResolvedCredentials,
 } from "./hosts-policy.js";
 import { parseSshPort } from "./target.js";
+import {
+  parseSocks5ProxySpec,
+  tryParseSocks5ProxyCommand,
+  type Socks5ProxyEndpoint,
+} from "../transport/socks5.js";
 import {
   Ssh2CompatibilityError,
   type SshClientOptions,
@@ -119,6 +125,11 @@ export interface Ssh2ConfigResolverOptions {
   env?: NodeJS.ProcessEnv;
   home?: string;
   runLocal?: LocalCommandRunner;
+  /**
+   * Optional policy validator & resolver invoked for every hop immediately after `ssh -G`
+   * resolves its real `(username, host, port)` (and BEFORE `hardUnsupportedOptions` fallback).
+   */
+  policyFor?: (endpoint: EndpointIdentity) => EffectiveHostPolicy | undefined;
   credentialsFor?: (
     endpoint: EndpointIdentity,
   ) => Promise<ResolvedCredentials> | ResolvedCredentials;
@@ -130,14 +141,25 @@ export interface ResolvedSsh2Endpoint {
   username: string;
   host: string;
   port: number;
+  identity: EndpointIdentity;
+  resolvedPolicy?: EffectiveHostPolicy;
   proxyCommand?: string;
+  socks5?: Socks5ProxyEndpoint;
   warnings: string[];
-  verification: { rejection?: string };
+  verification: {
+    rejection?: string;
+    commitAcceptedHostKeySync?: () => string | undefined;
+  };
+  endpointFingerprint?: string;
 }
 
 export interface ResolvedSsh2Connection extends ResolvedSsh2Endpoint {
   /** Ordered outermost-to-innermost, before the final endpoint. */
   proxyJumps?: readonly ResolvedSsh2Endpoint[];
+  /** Digest of effective SSH config + credentials across all hops for hot-reload change detection. */
+  configFingerprint?: string;
+  /** Ordered resolved identities across all hops (outermost jump -> ... -> target). */
+  resolvedIdentities?: readonly EndpointIdentity[];
 }
 
 export interface ParsedProxyJump {
@@ -247,6 +269,36 @@ function expandIncludePaths(pattern: string, baseDir: string, home: string): str
   }
 }
 
+function tokenizeSshDirectiveArgs(value: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
 /**
  * Parse ~/.ssh/config (and nested Include directives) to list concrete Host aliases.
  */
@@ -285,8 +337,7 @@ export function listSshConfigAliases(
       if (!value) continue;
 
       if (key === "include") {
-        for (const token of value.split(/\s+/)) {
-          const clean = token.replace(/^["']|["']$/g, "");
+        for (const clean of tokenizeSshDirectiveArgs(value)) {
           if (!clean) continue;
           const files = expandIncludePaths(clean, sshBaseDir, home);
           for (const included of files) parseFile(included, depth + 1);
@@ -332,6 +383,69 @@ export function listSshConfigAliases(
 
   parseFile(rootPath, 0);
   return [...aliases.values()].sort((a, b) => a.alias.localeCompare(b.alias));
+}
+
+/**
+ * Compute a deterministic digest over `(path, mtimeMs, ctimeMs, size)` across `~/.ssh/config`
+ * and all nested `Include` files/glob directories so `ConnectionPool` detects edits, creations,
+ * and deletions (including older-mtime files) without spawning `ssh -G` on unchanged calls.
+ */
+export function getSshConfigTreeStamp(
+  configFile?: string,
+  home = homedir(),
+): string {
+  const rootPath = configFile ? expandHome(configFile, home) : join(home, ".ssh", "config");
+  const visited = new Set<string>();
+  const sshBaseDir = join(home, ".ssh");
+  const hash = createHash("sha256");
+
+  const recordStat = (kind: "file" | "dir", p: string): boolean => {
+    try {
+      const st = statSync(p);
+      hash.update(`${kind}:${p}:${st.mtimeMs}:${st.ctimeMs}:${st.size}\n`);
+      return true;
+    } catch {
+      hash.update(`${kind}:${p}:MISSING\n`);
+      return false;
+    }
+  };
+
+  const scanFile = (filePath: string, depth: number) => {
+    if (depth > 5) return;
+    const normalizedPath = resolve(filePath);
+    if (visited.has(normalizedPath)) return;
+    visited.add(normalizedPath);
+
+    if (!recordStat("file", normalizedPath)) return;
+
+    let text: string;
+    try {
+      text = readFileSync(normalizedPath, "utf8");
+    } catch {
+      return;
+    }
+
+    for (const rawLine of text.split(/\r?\n/)) {
+      const stripped = rawLine.trim();
+      if (!stripped || stripped.startsWith("#")) continue;
+      const match = /^include(?:\s*=\s*|\s+)(.+)$/i.exec(stripped);
+      if (!match) continue;
+      const value = match[1]!.replace(/\s+#.*$/, "").trim();
+      for (const clean of tokenizeSshDirectiveArgs(value)) {
+        if (!clean) continue;
+        const expanded = expandHome(clean, home);
+        const full = isAbsolute(expanded) ? expanded : resolve(sshBaseDir, expanded);
+        if (full.includes("*") || full.includes("?")) {
+          recordStat("dir", dirname(full));
+        }
+        const includedFiles = expandIncludePaths(clean, sshBaseDir, home);
+        for (const inc of includedFiles) scanFile(inc, depth + 1);
+      }
+    }
+  };
+
+  scanFile(rootPath, 0);
+  return hash.digest("hex");
 }
 
 export function parseOpenSshConfig(text: string): ParsedOpenSshConfig {
@@ -568,6 +682,134 @@ function companionExecutable(
   return platform === "win32" ? `${name}.exe` : name;
 }
 
+function extractWireSshKeyType(key: Buffer): string | undefined {
+  if (key.length < 8) return undefined;
+  const len = key.readUInt32BE(0);
+  if (len < 1 || len > 64 || 4 + len > key.length) return undefined;
+  const alg = key.subarray(4, 4 + len).toString("ascii");
+  return /^[A-Za-z0-9@._-]+$/.test(alg) ? alg : undefined;
+}
+
+const UNSAFE_KNOWN_HOSTS_NAME = /[\s\0\r\n,*?!#@|\[\]]/;
+
+/**
+ * Split an OpenSSH `ssh -G` `userknownhostsfile` / `globalknownhostsfile` value into
+ * individual path tokens without corrupting home directories that contain spaces
+ * (e.g. `C:\Users\John Doe/.ssh/known_hosts C:\Users\John Doe/.ssh/known_hosts2`).
+ */
+export function tokenizeKnownHostsPaths(rawValue: string, home: string): string[] {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return [];
+  if (trimmed.includes('"') || trimmed.includes("'")) {
+    return tokenizeSshDirectiveArgs(trimmed).map((t) => expandHome(t, home));
+  }
+  const parts = trimmed
+    .split(/\s+(?=~[/\\]|[A-Za-z]:[/\\]|\/|none(?:\s|$))/i)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  return parts.map((p) => (p.toLowerCase() === "none" ? "none" : expandHome(p, home)));
+}
+
+function lineMatchesKnownHost(hostField: string, lookupHost: string): boolean {
+  if (hostField.startsWith("|1|")) {
+    const parts = hostField.split("|");
+    if (parts.length !== 4 || !parts[2] || !parts[3]) return false;
+    try {
+      const salt = Buffer.from(parts[2], "base64");
+      const mac = createHmac("sha1", salt).update(lookupHost).digest("base64");
+      return mac === parts[3];
+    } catch {
+      return false;
+    }
+  }
+  return hostField.split(",").some((entry) => entry.trim() === lookupHost);
+}
+
+function formatHashedKnownHost(lookupHost: string): string {
+  const salt = randomBytes(20);
+  const mac = createHmac("sha1", salt).update(lookupHost).digest("base64");
+  return `|1|${salt.toString("base64")}|${mac}`;
+}
+
+function resolvePrimaryUserKnownHostsFile(
+  config: ParsedOpenSshConfig,
+  home: string,
+  overrideKnownHostsFile?: string,
+): string | undefined {
+  if (overrideKnownHostsFile) {
+    return overrideKnownHostsFile.toLowerCase() === "none"
+      ? undefined
+      : expandHome(overrideKnownHostsFile, home);
+  }
+  const configured = config.get("userknownhostsfile") ?? [];
+  if (configured.length === 0) {
+    return join(home, ".ssh", "known_hosts");
+  }
+  const tokens = configured.flatMap((raw) => tokenizeKnownHostsPaths(raw, home));
+  const firstWritable = tokens.find((t) => t.toLowerCase() !== "none");
+  return firstWritable;
+}
+
+function buildEndpointFingerprint(
+  openSsh: ParsedOpenSshConfig,
+  host: string,
+  port: number,
+  username: string,
+  proxyCommand: string | undefined,
+  socks5: Socks5ProxyEndpoint | undefined,
+  credentials: ResolvedCredentials,
+  knownHostKeys: KnownHostKeys | undefined,
+  overrideKnownHostsFile?: string,
+): string {
+  const hash = createHash("sha256");
+  const trackedKeys = [
+    "hostname",
+    "port",
+    "user",
+    "proxyjump",
+    "proxycommand",
+    "identityfile",
+    "identitiesonly",
+    "identityagent",
+    "stricthostkeychecking",
+    "hostkeyalias",
+    "hashknownhosts",
+    "userknownhostsfile",
+    "globalknownhostsfile",
+    "ciphers",
+    "macs",
+    "kexalgorithms",
+    "hostkeyalgorithms",
+    "compression",
+    "connecttimeout",
+    "serveraliveinterval",
+    "serveralivecountmax",
+    "addressfamily",
+    "bindaddress",
+    "pubkeyauthentication",
+  ];
+  hash.update(
+    JSON.stringify({
+      host,
+      port,
+      username,
+      proxyCommand: proxyCommand ?? null,
+      socks5: socks5 ?? null,
+      overrideKnownHostsFile: overrideKnownHostsFile ?? null,
+      acceptedHostKeys: knownHostKeys ? [...knownHostKeys.accepted].sort() : null,
+      revokedHostKeys: knownHostKeys ? [...knownHostKeys.revoked].sort() : null,
+      hasPassword: Boolean(credentials.password),
+      passwordHash: credentials.password
+        ? createHash("sha256").update(credentials.password).digest("hex")
+        : null,
+      passphraseHash: credentials.passphrase
+        ? createHash("sha256").update(credentials.passphrase).digest("hex")
+        : null,
+      directives: trackedKeys.map((k) => [k, openSsh.get(k) ?? []]),
+    }),
+  );
+  return hash.digest("hex");
+}
 function parseInteger(value: string | undefined, fallback: number): number {
   if (!value || value === "none") return fallback;
   const parsed = Number(value);
@@ -616,18 +858,11 @@ async function existingConfigPaths(
 ): Promise<string[]> {
   const paths: string[] = [];
   for (const rawValue of values) {
-    if (rawValue.toLowerCase() === "none") continue;
-    const whole = expandHome(rawValue, home);
-    try {
-      await access(whole);
-      paths.push(whole);
-      continue;
-    } catch {}
-    for (const token of rawValue.split(/\s+/).filter(Boolean)) {
-      const p = expandHome(token, home);
+    for (const token of tokenizeKnownHostsPaths(rawValue, home)) {
+      if (token === "none") continue;
       try {
-        await access(p);
-        paths.push(p);
+        await access(token);
+        paths.push(token);
       } catch {}
     }
   }
@@ -854,6 +1089,7 @@ interface ResolverContext {
   runLocal: LocalCommandRunner;
   executable: string;
   connectTimeout: number;
+  policyFor?: Ssh2ConfigResolverOptions["policyFor"];
   credentialsFor?: Ssh2ConfigResolverOptions["credentialsFor"];
 }
 
@@ -891,7 +1127,9 @@ async function resolveSsh2Endpoint(
     "-o",
     `ConnectTimeout=${context.connectTimeout}`,
   );
-  if (request.disableProxyJump) args.push("-o", "ProxyJump=none");
+  if (request.disableProxyJump) {
+    args.push("-o", "ProxyJump=none", "-o", "ProxyCommand=none");
+  }
   if (request.username) args.push("-l", request.username);
   if (request.port !== undefined) args.push("-p", String(request.port));
   args.push(request.target);
@@ -914,6 +1152,23 @@ async function resolveSsh2Endpoint(
   }
 
   const openSsh = parseOpenSshConfig(generated.stdout.toString("utf8"));
+  const host = first(openSsh, "hostname");
+  const username = first(openSsh, "user");
+  const port = parseInteger(first(openSsh, "port"), 22);
+  if (!host || !username || /[\s\0\r\n]/.test(host) || port < 1 || port > 65_535) {
+    throw new Ssh2CompatibilityError("OpenSSH returned an invalid host, user, or port for ssh2");
+  }
+
+  // Enforce allowHosts / denyHosts & resolve per-endpoint host policy on the real resolved
+  // `(username, host, port)` BEFORE `hardUnsupportedOptions` can trigger an OpenSSH CLI fallback!
+  const identity: EndpointIdentity = {
+    alias: request.alias ?? request.target,
+    username,
+    host,
+    port,
+  };
+  const resolvedPolicy = context.policyFor?.(identity);
+
   const unsupported = hardUnsupportedOptions(openSsh, request.role);
   if (unsupported.length > 0) {
     throw new Ssh2CompatibilityError(
@@ -922,19 +1177,18 @@ async function resolveSsh2Endpoint(
     );
   }
 
-  const host = first(openSsh, "hostname");
-  const username = first(openSsh, "user");
-  const port = parseInteger(first(openSsh, "port"), 22);
-  if (!host || !username || /[\s\0\r\n]/.test(host) || port < 1 || port > 65_535) {
-    throw new Ssh2CompatibilityError("OpenSSH returned an invalid host, user, or port for ssh2");
-  }
-
   const strictChecking = first(openSsh, "stricthostkeychecking")?.toLowerCase();
+  const hashKnownHosts = enabled(first(openSsh, "hashknownhosts"));
   const hostKeyName = first(openSsh, "hostkeyalias") ?? host;
   const lookupHost = port === 22 ? hostKeyName : `[${hostKeyName}]:${port}`;
   const warnings: string[] = [];
-  const verification: { rejection?: string } = {};
+  const verification: {
+    rejection?: string;
+    commitAcceptedHostKeySync?: () => string | undefined;
+  } = {};
 
+  const overrideKnownHosts = request.role === "target" ? context.options.knownHostsFile : undefined;
+  let knownHostKeysForFingerprint: KnownHostKeys | undefined;
   let hostVerifier: (key: Buffer) => boolean;
   if (strictChecking === "no" || strictChecking === "off") {
     warnings.push(
@@ -949,38 +1203,133 @@ async function resolveSsh2Endpoint(
       context.home,
       lookupHost,
       context.runLocal,
-      request.role === "target" ? context.options.knownHostsFile : undefined,
+      overrideKnownHosts,
     );
-    if (knownHostKeys.accepted.size === 0) {
-      const authority = knownHostKeys.hasCertificateAuthority
-        ? " The host is trusted only through @cert-authority, which ssh2 mode does not support."
-        : " Connect once manually with ssh to verify and enroll the host key in known_hosts.";
-      throw new Ssh2CompatibilityError(
-        `No directly trusted host key for ${lookupHost} was found in OpenSSH known_hosts.${authority}`,
-        knownHostKeys.hasCertificateAuthority ? ["@cert-authority"] : ["unknown host key"],
+    knownHostKeysForFingerprint = knownHostKeys;
+    const isAcceptNew = strictChecking === "accept-new";
+    const isBrandNewHost =
+      knownHostKeys.accepted.size === 0
+      && knownHostKeys.revoked.size === 0
+      && !knownHostKeys.hasCertificateAuthority;
+
+    if (isAcceptNew && isBrandNewHost) {
+      if (UNSAFE_KNOWN_HOSTS_NAME.test(hostKeyName)) {
+        throw new Ssh2CompatibilityError(
+          `Refusing StrictHostKeyChecking=accept-new for unsafe host key identifier ${JSON.stringify(hostKeyName)}`,
+          ["unknown host key"],
+        );
+      }
+      const targetKnownHostsPath = resolvePrimaryUserKnownHostsFile(
+        openSsh,
+        context.home,
+        overrideKnownHosts,
       );
+      let sessionPinnedBase64: string | undefined;
+      let sessionKeyType: string | undefined;
+
+      hostVerifier = (key: Buffer) => {
+        const keyType = extractWireSshKeyType(key);
+        if (!keyType || !SUPPORTED_HOST_KEYS.has(keyType as ServerHostKeyAlgorithm)) {
+          verification.rejection = `Server presented an unsupported or malformed SSH host key for ${lookupHost}`;
+          return false;
+        }
+        const encoded = key.toString("base64");
+        if (sessionPinnedBase64 && sessionPinnedBase64 !== encoded) {
+          verification.rejection = `The host key presented by ${lookupHost} changed mid-session`;
+          return false;
+        }
+        sessionPinnedBase64 = encoded;
+        sessionKeyType = keyType;
+        return true;
+      };
+
+      verification.commitAcceptedHostKeySync = () => {
+        if (!sessionPinnedBase64 || !sessionKeyType) return undefined;
+        if (!targetKnownHostsPath) {
+          knownHostKeys.accepted.add(sessionPinnedBase64);
+          return `Accepted ephemeral ${sessionKeyType} host key for ${lookupHost} (UserKnownHostsFile=none, StrictHostKeyChecking=accept-new).`;
+        }
+
+        mkdirSync(dirname(targetKnownHostsPath), { recursive: true, mode: 0o700 });
+        let existingText = "";
+        try {
+          existingText = readFileSync(targetKnownHostsPath, "utf8");
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw new Error(
+              `StrictHostKeyChecking=accept-new could not read ${targetKnownHostsPath}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+
+        let alreadyRecorded = false;
+        for (const rawLine of existingText.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith("#")) continue;
+          const fields = line.split(/\s+/);
+          let marker: string | undefined;
+          if (fields[0]?.startsWith("@")) marker = fields.shift();
+          if (fields.length < 3) continue;
+          if (!lineMatchesKnownHost(fields[0]!, lookupHost)) continue;
+
+          if (marker === "@revoked") {
+            throw new Error(`The host key for ${lookupHost} is marked @revoked`);
+          }
+          if (fields[2] === sessionPinnedBase64) {
+            alreadyRecorded = true;
+          } else {
+            throw new Error(
+              `The host key presented by ${lookupHost} does not match OpenSSH known_hosts`,
+            );
+          }
+        }
+
+        if (!alreadyRecorded) {
+          const hostField = hashKnownHosts ? formatHashedKnownHost(lookupHost) : lookupHost;
+          const prefix =
+            existingText.length > 0 && !existingText.endsWith("\n") ? "\n" : "";
+          try {
+            appendFileSync(
+              targetKnownHostsPath,
+              `${prefix}${hostField} ${sessionKeyType} ${sessionPinnedBase64}\n`,
+              { encoding: "utf8", mode: 0o600 },
+            );
+          } catch (err) {
+            throw new Error(
+              `StrictHostKeyChecking=accept-new failed to persist host key for ${lookupHost} to ${targetKnownHostsPath}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+        knownHostKeys.accepted.add(sessionPinnedBase64);
+        return `Enrolled new ${sessionKeyType} host key for ${lookupHost} in ${targetKnownHostsPath} (StrictHostKeyChecking=accept-new).`;
+      };
+    } else {
+      if (knownHostKeys.accepted.size === 0) {
+        const authority = knownHostKeys.hasCertificateAuthority
+          ? " The host is trusted only through @cert-authority, which ssh2 mode does not support."
+          : " Connect once manually with ssh to verify and enroll the host key in known_hosts (or configure StrictHostKeyChecking=accept-new).";
+        throw new Ssh2CompatibilityError(
+          `No directly trusted host key for ${lookupHost} was found in OpenSSH known_hosts.${authority}`,
+          knownHostKeys.hasCertificateAuthority ? ["@cert-authority"] : ["unknown host key"],
+        );
+      }
+      hostVerifier = (key: Buffer) => {
+        const encoded = key.toString("base64");
+        if (knownHostKeys.revoked.has(encoded)) {
+          verification.rejection = `The host key for ${lookupHost} is marked @revoked`;
+          return false;
+        }
+        if (!knownHostKeys.accepted.has(encoded)) {
+          verification.rejection = `The host key presented by ${lookupHost} does not match OpenSSH known_hosts`;
+          return false;
+        }
+        return true;
+      };
     }
-    hostVerifier = (key: Buffer) => {
-      const encoded = key.toString("base64");
-      if (knownHostKeys.revoked.has(encoded)) {
-        verification.rejection = `The host key for ${lookupHost} is marked @revoked`;
-        return false;
-      }
-      if (!knownHostKeys.accepted.has(encoded)) {
-        verification.rejection = `The host key presented by ${lookupHost} does not match OpenSSH known_hosts`;
-        return false;
-      }
-      return true;
-    };
   }
 
   const credentials: ResolvedCredentials = context.credentialsFor
-    ? await context.credentialsFor({
-        alias: request.alias ?? request.target,
-        username,
-        host,
-        port,
-      })
+    ? await context.credentialsFor(identity)
     : {};
 
   const authentication = await buildAuthentication(
@@ -1026,6 +1375,18 @@ async function resolveSsh2Endpoint(
         username,
       });
 
+  const endpointFingerprint = buildEndpointFingerprint(
+    openSsh,
+    host,
+    port,
+    username,
+    proxyCommand,
+    undefined,
+    credentials,
+    knownHostKeysForFingerprint,
+    overrideKnownHosts,
+  );
+
   return {
     endpoint: {
       config,
@@ -1033,12 +1394,155 @@ async function resolveSsh2Endpoint(
       username,
       host,
       port,
+      identity,
+      resolvedPolicy,
       proxyCommand,
       warnings,
       verification,
+      endpointFingerprint,
     },
     openSsh,
   };
+}
+
+const MAX_PROXY_JUMP_HOPS = 16;
+
+function jumpCycleKey(aliasOrHost: string, username: string | undefined, port: number | undefined): string {
+  return `${username ?? ""}@${aliasOrHost.toLowerCase()}:${port ?? ""}`;
+}
+
+async function resolveJumpChain(
+  context: ResolverContext,
+  jumpSpecs: readonly ParsedProxyJump[],
+  ancestors: ReadonlySet<string>,
+  hopsUsed = 0,
+): Promise<ResolvedSsh2Endpoint[]> {
+  if (jumpSpecs.length === 0) return [];
+  if (hopsUsed + jumpSpecs.length > MAX_PROXY_JUMP_HOPS) {
+    throw new Ssh2CompatibilityError(
+      `ssh2 supports at most ${MAX_PROXY_JUMP_HOPS} ProxyJump hops`,
+      ["ProxyJump"],
+    );
+  }
+  const result: ResolvedSsh2Endpoint[] = [];
+  const seenInChain = new Set(ancestors);
+
+  for (let i = 0; i < jumpSpecs.length; i++) {
+    const jump = jumpSpecs[i]!;
+    // In OpenSSH (`ssh -J A,B target` or `ProxyJump A,B`), only the leftmost hop `A`
+    // recursively follows its own `ssh_config` ProxyJump; subsequent hops `B` already
+    // have `A` explicitly specified as their jump predecessor.
+    const isLeftmost = i === 0;
+    const rawKey = jumpCycleKey(jump.host, jump.username, jump.port);
+    if (seenInChain.has(rawKey)) {
+      throw new Ssh2CompatibilityError(
+        `ProxyJump cycle detected involving ${JSON.stringify(jump.source)}`,
+        ["ProxyJump cycle"],
+      );
+    }
+
+    const resolved = await resolveSsh2Endpoint(context, {
+      target: jump.host,
+      alias: jump.host,
+      username: jump.username,
+      port: jump.port,
+      disableProxyJump: !isLeftmost,
+      role: "jump",
+    });
+
+    const endpointKey = jumpCycleKey(
+      resolved.endpoint.host,
+      resolved.endpoint.username,
+      resolved.endpoint.port,
+    );
+    if (seenInChain.has(endpointKey)) {
+      throw new Ssh2CompatibilityError(
+        `ProxyJump cycle detected involving ${resolved.endpoint.hostLabel}`,
+        ["ProxyJump cycle"],
+      );
+    }
+
+    if (isLeftmost) {
+      const parentProxyJump = first(resolved.openSsh, "proxyjump");
+      const originalJumpHost =
+        first(resolved.openSsh, "host")
+        ?? jump.host.slice(jump.host.lastIndexOf("@") + 1);
+      const parentSpecs = parseProxyJump(
+        isNone(parentProxyJump)
+          ? undefined
+          : expandProxyJumpTokens(parentProxyJump!, {
+              host: resolved.endpoint.host,
+              originalHost: originalJumpHost,
+              port: resolved.endpoint.port,
+              username: resolved.endpoint.username,
+            }),
+      );
+      if (parentSpecs.length > 0) {
+        const nextAncestors = new Set(seenInChain);
+        nextAncestors.add(rawKey);
+        nextAncestors.add(endpointKey);
+        const parentEndpoints = await resolveJumpChain(
+          context,
+          parentSpecs,
+          nextAncestors,
+          hopsUsed + jumpSpecs.length,
+        );
+        for (const pe of parentEndpoints) {
+          seenInChain.add(jumpCycleKey(pe.host, pe.username, pe.port));
+        }
+        result.push(...parentEndpoints);
+      }
+    }
+
+    seenInChain.add(rawKey);
+    seenInChain.add(endpointKey);
+    result.push(resolved.endpoint);
+    if (hopsUsed + result.length > MAX_PROXY_JUMP_HOPS) {
+      throw new Ssh2CompatibilityError(
+        `ssh2 supports at most ${MAX_PROXY_JUMP_HOPS} ProxyJump hops`,
+        ["ProxyJump"],
+      );
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Lightweight `ssh -G` probe returning the resolved target identity for OpenSSH CLI mode
+ * so `allowHosts`, `denyHosts`, and wildcard `readOnly` policies also apply to `transport: "openssh"`.
+ */
+export async function probeOpenSshTargetIdentity(
+  options: SshClientOptions,
+  resolverOptions: Ssh2ConfigResolverOptions = {},
+): Promise<EndpointIdentity | undefined> {
+  validateConfigTarget(options.target);
+  const platform = resolverOptions.platform ?? process.platform;
+  const executable = options.executable ?? (platform === "win32" ? "ssh.exe" : "ssh");
+  const runLocal = resolverOptions.runLocal ?? runLocalCommand;
+  const args: string[] = [];
+  if (options.configFile) args.push("-F", options.configFile);
+  args.push("-G", "-o", "BatchMode=yes");
+  const explicitPort = parseSshPort(options.port);
+  if (explicitPort !== undefined) args.push("-p", String(explicitPort));
+  args.push(options.target);
+  try {
+    const generated = await runLocal(executable, args, 10_000);
+    if (generated.exitCode !== 0) return undefined;
+    const openSsh = parseOpenSshConfig(generated.stdout.toString("utf8"));
+    const host = first(openSsh, "hostname");
+    const username = first(openSsh, "user");
+    const port = parseInteger(first(openSsh, "port"), 22);
+    if (!host || !username) return undefined;
+    return {
+      alias: options.alias ?? options.target,
+      username,
+      host,
+      port,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 export async function resolveSsh2Connection(
@@ -1059,6 +1563,7 @@ export async function resolveSsh2Connection(
     runLocal: resolverOptions.runLocal ?? runLocalCommand,
     executable: options.executable ?? (platform === "win32" ? "ssh.exe" : "ssh"),
     connectTimeout,
+    policyFor: resolverOptions.policyFor,
     credentialsFor: resolverOptions.credentialsFor,
   };
 
@@ -1087,21 +1592,14 @@ export async function resolveSsh2Connection(
         }),
   );
 
-  const proxyJumps: ResolvedSsh2Endpoint[] = [];
-  for (const jump of jumpSpecs) {
-    const resolved = await resolveSsh2Endpoint(context, {
-      target: jump.host,
-      alias: jump.host,
-      username: jump.username,
-      port: jump.port,
-      disableProxyJump: true,
-      role: "jump",
-    });
-    proxyJumps.push(resolved.endpoint);
-  }
+  const initialAncestors = new Set<string>([
+    jumpCycleKey(options.alias ?? options.target, undefined, options.port),
+    jumpCycleKey(targetHost, targetUsername, targetPort),
+  ]);
+  const proxyJumps = await resolveJumpChain(context, jumpSpecs, initialAncestors);
 
-  // ProxyCommand is supported on the outermost hop (either target directly when no ProxyJump,
-  // or proxyJumps[0] when hopping through a bastion). Inner hops already run over forwardOut.
+  // ProxyCommand / SOCKS5 is supported on the outermost hop (either target directly when no ProxyJump,
+  // or proxyJumps[0] when hopping through a bastion chain). Inner hops already run over forwardOut.
   if (proxyJumps.length > 0) {
     for (let i = 1; i < proxyJumps.length; i++) {
       if (proxyJumps[i]!.proxyCommand) {
@@ -1117,6 +1615,27 @@ export async function resolveSsh2Connection(
         ["ProxyCommand"],
       );
     }
+  }
+
+  // Promote standard SOCKS5 ProxyCommand (connect.exe -S / nc -x / ncat --proxy-type socks5)
+  // or explicit policy `socks5` on the outermost hop to zero-subprocess native SOCKS5.
+  const outermost = proxyJumps.length > 0 ? proxyJumps[0]! : target.endpoint;
+  const outermostPolicySocks5 =
+    outermost.resolvedPolicy?.socks5 ?? (proxyJumps.length === 0 ? options.socks5 : undefined);
+  if (outermost.proxyCommand) {
+    const detectedSocks = tryParseSocks5ProxyCommand(
+      outermost.proxyCommand,
+      outermost.host,
+      outermost.port,
+      platform,
+      context.env,
+    );
+    if (detectedSocks) {
+      outermost.socks5 = detectedSocks;
+      outermost.proxyCommand = undefined;
+    }
+  } else if (outermostPolicySocks5) {
+    outermost.socks5 = parseSocks5ProxySpec(outermostPolicySocks5);
   }
 
   if (proxyJumps.length > 0) {
@@ -1139,8 +1658,20 @@ export async function resolveSsh2Connection(
     }
   }
 
+  const allEndpoints = [...proxyJumps, target.endpoint];
+  const chainHash = createHash("sha256");
+  chainHash.update(
+    JSON.stringify({
+      outermostSocks5: outermost.socks5 ?? null,
+      outermostProxyCommand: outermost.proxyCommand ?? null,
+      hops: allEndpoints.map((ep) => ep.endpointFingerprint ?? ep.hostLabel),
+    }),
+  );
+
   return {
     ...target.endpoint,
     proxyJumps,
+    configFingerprint: chainHash.digest("hex"),
+    resolvedIdentities: allEndpoints.map((ep) => ep.identity),
   };
 }

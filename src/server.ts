@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -20,8 +21,10 @@ import {
   type PooledConnection,
 } from "./transport/pool.js";
 
+const pkgJson = createRequire(import.meta.url)("../package.json") as { version?: string };
+
 export const SERVER_NAME = "ssh-remote-mcp";
-export const SERVER_VERSION = "0.1.2";
+export const SERVER_VERSION = pkgJson.version ?? "0.2.0";
 
 export const MCP_INSTRUCTIONS = [
   "ssh-remote-mcp: Multi-host SSH MCP server for production Linux/Unix and Windows servers.",
@@ -83,24 +86,6 @@ function okText(text: string): CallToolResult {
   return {
     content: [{ type: "text", text }],
   };
-}
-
-function attachConnection(ctx: ToolAuditContext, conn: PooledConnection): void {
-  ctx.conn = conn;
-  ctx.target ??= conn.parsed.raw;
-  ctx.platform = conn.environment.platform;
-  ctx.transport = conn.client.transport;
-  if (!conn.auditInitialWarningsLogged) {
-    conn.auditInitialWarningsLogged = true;
-    if (conn.client.fallbackReason) {
-      ctx.degraded = true;
-    }
-    if (conn.warnings.length > 0) {
-      ctx.warnings.push(...conn.warnings);
-    } else if (conn.client.fallbackReason) {
-      ctx.warnings.push(`Transport fallback (${conn.client.transport}): ${conn.client.fallbackReason}`);
-    }
-  }
 }
 
 function createProgressReporter(extra: {
@@ -170,7 +155,7 @@ export function createSshMcpServer(
   const audit =
     options.auditLogger
     ?? new AuditLogger(
-      pool.policyStore.auditLogPath,
+      () => pool.policyStore.auditLogPath,
       (text) => pool.policyStore.redact(text),
     );
 
@@ -183,6 +168,28 @@ export function createSshMcpServer(
       instructions: MCP_INSTRUCTIONS,
     },
   );
+
+  function attachConnection(ctx: ToolAuditContext, conn: PooledConnection): void {
+    if (ctx.conn !== conn) {
+      if (ctx.conn) pool.releaseOperation(ctx.conn);
+      pool.beginOperation(conn);
+      ctx.conn = conn;
+    }
+    ctx.target ??= conn.parsed.raw;
+    ctx.platform = conn.environment.platform;
+    ctx.transport = conn.client.transport;
+    if (!conn.auditInitialWarningsLogged) {
+      conn.auditInitialWarningsLogged = true;
+      if (conn.client.fallbackReason) {
+        ctx.degraded = true;
+      }
+      if (conn.warnings.length > 0) {
+        ctx.warnings.push(...conn.warnings);
+      } else if (conn.client.fallbackReason) {
+        ctx.warnings.push(`Transport fallback (${conn.client.transport}): ${conn.client.fallbackReason}`);
+      }
+    }
+  }
 
   async function runTool(
     toolName: string,
@@ -252,6 +259,11 @@ export function createSshMcpServer(
         isError: true,
         content: [{ type: "text", text: formatted }],
       };
+    } finally {
+      if (ctx.conn) {
+        pool.releaseOperation(ctx.conn);
+        ctx.conn = undefined;
+      }
     }
   }
 
