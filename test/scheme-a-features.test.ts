@@ -37,6 +37,15 @@ afterEach(async () => {
   }
 });
 
+function generateValidEd25519KeyPair() {
+  for (;;) {
+    const kp = utils.generateKeyPairSync("ed25519");
+    if (!(utils.parseKey(kp.private) instanceof Error) && !(utils.parseKey(kp.public) instanceof Error)) {
+      return kp;
+    }
+  }
+}
+
 async function startMiniSshServer(options: {
   id: string;
   username: string;
@@ -49,7 +58,7 @@ async function startMiniSshServer(options: {
   connectCount: () => number;
   close: () => Promise<void>;
 }> {
-  const privateKeyPem = options.hostPrivateKeyPem ?? utils.generateKeyPairSync("ed25519").private;
+  const privateKeyPem = options.hostPrivateKeyPem ?? generateValidEd25519KeyPair().private;
   let connects = 0;
 
   const server = new SshServer({ hostKeys: [privateKeyPem] }, (client) => {
@@ -272,6 +281,7 @@ describe("PolicyStore zero-restart hot-reload & wildcard host policies", () => {
           "10.144.144.2": { readOnly: false, connectTimeoutSeconds: 12 },
         },
       }),
+      { mode: 0o600 },
     );
     writeFileSync(
       secretsPath,
@@ -329,6 +339,7 @@ describe("PolicyStore zero-restart hot-reload & wildcard host policies", () => {
           "socks-box": { socks5: "socks5://proxyuser:socks-secret-xyz@127.0.0.1:10808" },
         },
       }),
+      { mode: 0o600 },
     );
     const bumpTime3 = new Date(Date.now() + 6_000);
     utimesSync(hostsPath, bumpTime3, bumpTime3);
@@ -522,6 +533,7 @@ describe("Chained 3-hop ProxyJump + Native SOCKS5 + StrictHostKeyChecking=accept
           "target-*": { readOnly: false },
         },
       }),
+      { mode: 0o600 },
     );
     writeFileSync(
       secretsPath,

@@ -265,6 +265,16 @@ function attachRealSftp(acceptSftp: () => ssh2.SFTPWrapper, control: SftpFaultCo
   });
 }
 
+function generateValidEd25519KeyPair() {
+  // Work around upstream ssh2 keygen.js bug where leading 0x00 in Ed25519 pubkey (~1/256) yields a 31-byte key
+  for (;;) {
+    const kp = utils.generateKeyPairSync("ed25519");
+    if (!(utils.parseKey(kp.private) instanceof Error) && !(utils.parseKey(kp.public) instanceof Error)) {
+      return kp;
+    }
+  }
+}
+
 async function startTestSshServer(options: {
   username: string;
   password?: string;
@@ -272,7 +282,7 @@ async function startTestSshServer(options: {
   enableSftp?: boolean;
   enableTcpForward?: boolean;
 }): Promise<TestSshServerHandle> {
-  const keyPair = utils.generateKeyPairSync("ed25519");
+  const keyPair = generateValidEd25519KeyPair();
   const activeConnections = new Set<Connection>();
   const sftpControl: SftpFaultControl = {
     delayWriteMs: 0,
@@ -481,7 +491,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     mkdirSync(localSandbox, { recursive: true });
 
     // Generate real Ed25519 client keypair
-    const clientKeyPair = utils.generateKeyPairSync("ed25519");
+    const clientKeyPair = generateValidEd25519KeyPair();
     const clientKeyPath = join(rootTmp, "id_ed25519");
     writeFileSync(clientKeyPath, clientKeyPair.private, { mode: 0o600 });
     const parsedPub = utils.parseKey(clientKeyPair.public);
