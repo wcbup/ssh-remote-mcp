@@ -60,6 +60,22 @@ function splitNul(buffer: Buffer): string[] {
   return values;
 }
 
+function normalizeRgGlob(rawGlob: string): string {
+  const clean = rawGlob.replace(/\\/g, "/");
+  if (clean === "./" || clean === "**/") return "**";
+  return rawGlob;
+}
+
+function normalizeFallbackGlob(rawGlob: string): { primary: string; zeroDir: string } {
+  if (!rawGlob.trim()) return { primary: "", zeroDir: "" };
+  let g = rawGlob.replace(/\\/g, "/");
+  while (g.startsWith("./")) g = g.slice(2);
+  while (g.startsWith("**/")) g = g.slice(3);
+  if (!g || g === "**") return { primary: "*", zeroDir: "*" };
+  const zeroDir = g.replace(/\/\*\*\//g, "/");
+  return { primary: g, zeroDir };
+}
+
 function buildUnixExecCleanupCommand(token: string): string {
   const dir = `ssh-mcp-exec-${token}`;
   const script = `
@@ -542,11 +558,15 @@ printf '__TRUNC__\\0%s\\0' "$truncated"
     signal?: AbortSignal,
   ): Promise<RemoteFindEntry[]> {
     const safeLimit = Math.max(1, Math.min(2_000, limit));
+    const rgPattern = normalizeRgGlob(pattern);
+    const fallbackGlob = normalizeFallbackGlob(pattern);
     return this.runFramedControl(
       `findEntries ${remotePath}`,
       `
 root=${shellQuote(remotePath)}
-pattern=${shellQuote(pattern)}
+rg_pattern=${shellQuote(rgPattern)}
+fallback_pattern=${shellQuote(fallbackGlob.primary)}
+fallback_zero=${shellQuote(fallbackGlob.zeroDir)}
 limit=${safeLimit}
 [ -d "$root" ] || { printf 'Directory not found: %s\\n' "$root" >&2; exit 1; }
 cd -- "$root" || exit 1
@@ -560,7 +580,7 @@ emit() {
   [ "$count" -ge "$limit" ]
 }
 if command -v rg >/dev/null 2>&1; then
-  rg --files --hidden -0 --glob="$pattern" -g '!.git' -g '!.git/**' -g '!**/.git/**' -g '!node_modules' -g '!node_modules/**' -g '!**/node_modules/**' . | tr '\\0' '\\n' | {
+  rg --files --hidden --no-ignore -0 --glob="$rg_pattern" -g '!.git' -g '!.git/**' -g '!**/.git/**' -g '!node_modules' -g '!node_modules/**' -g '!**/node_modules/**' . | tr '\\0' '\\n' | {
     while IFS= read -r rel; do
       rel="\${rel#./}"
       case "$rel" in .git|.git/*|node_modules|node_modules/*|*/.git|*/.git/*|*/node_modules|*/node_modules/*) continue ;; esac
@@ -574,8 +594,13 @@ else
       [ "$candidate" = "." ] && continue
       rel="\${candidate#./}"
       case "$rel" in .git|.git/*|node_modules|node_modules/*|*/.git|*/.git/*|*/node_modules|*/node_modules/*) continue ;; esac
-      if [ "$pattern" != "\${pattern%/*}" ]; then target="$rel"; else target="\${rel##*/}"; fi
-      case "$target" in $pattern) emit "$rel" && break ;; esac
+      if [ "$fallback_pattern" != "\${fallback_pattern%/*}" ]; then target="$rel"; else target="\${rel##*/}"; fi
+      matched=0
+      case "$target" in $fallback_pattern) matched=1 ;; esac
+      if [ "$matched" -eq 0 ] && [ "$fallback_zero" != "$fallback_pattern" ]; then
+        case "$rel" in $fallback_zero) matched=1 ;; esac
+      fi
+      if [ "$matched" -eq 1 ]; then emit "$rel" && break; fi
     done
     exit 0
   }
@@ -609,9 +634,12 @@ exit 0
       "--line-number",
       "--color=never",
       "--hidden",
+      "--no-ignore",
+      "--max-count",
+      String(safeLimit),
       ...(options.ignoreCase ? ["--ignore-case"] : []),
       ...(options.literal ? ["--fixed-strings"] : []),
-      ...(options.glob ? [`--glob=${options.glob}`] : []),
+      ...(options.glob ? [`--glob=${normalizeRgGlob(options.glob)}`] : []),
       "--glob",
       "!.git",
       "--glob",
@@ -630,9 +658,12 @@ exit 0
     const quotedRg = rgArgs.map(shellQuote).join(" ");
     const fallbackFlags = [
       ...(options.ignoreCase ? ["-i"] : []),
-      ...(options.literal ? ["-F"] : []),
+      options.literal ? "-F" : "-E",
     ].join(" ");
-    const glob = options.glob ?? "";
+    const fallbackGlob = options.glob
+      ? normalizeFallbackGlob(options.glob)
+      : { primary: "", zeroDir: "" };
+    const grepTmpToken = randomBytes(6).toString("hex");
 
     return this.runFramedControl(
       `grep ${remotePath}`,
@@ -641,9 +672,11 @@ root=${shellQuote(remotePath)}
 if [ -d "$root" ]; then
   cd -- "$root" || exit 1
   target=.
+  root_kind=D
 elif [ -f "$root" ]; then
   cd -- "$(dirname -- "$root")" || exit 1
   target="./$(basename -- "$root")"
+  root_kind=F
 else
   printf 'Path not found: %s\\n' "$root" >&2
   exit 1
@@ -656,54 +689,74 @@ file_candidates() {
   fi
 }
 if command -v rg >/dev/null 2>&1; then
-  printf 'R\\0'
+  printf 'R%s\\0' "$root_kind"
   status=0
   rg ${quotedRg} "$target" || status=$?
   [ "$status" -eq 0 ] || [ "$status" -eq 1 ] || exit "$status"
 else
-  printf 'G\\0'
+  printf 'G%s\\0' "$root_kind"
   pattern=${shellQuote(pattern)}
-  glob=${shellQuote(glob)}
+  glob=${shellQuote(fallbackGlob.primary)}
+  glob_zero=${shellQuote(fallbackGlob.zeroDir)}
   limit=${safeLimit}
   count=0
   validation=0
   printf '' | grep ${fallbackFlags} -- "$pattern" >/dev/null 2>&1 || validation=$?
   [ "$validation" -eq 0 ] || [ "$validation" -eq 1 ] || { printf 'Invalid grep pattern\\n' >&2; exit 2; }
-  tmp="\${TMPDIR:-/tmp}/ssh-mcp-grep.$$"
+  tmp="\${TMPDIR:-/tmp}/ssh-mcp-grep.${grepTmpToken}.$$"
   trap 'rm -f "$tmp"' EXIT HUP INT TERM
-  file_candidates | tr '\\0' '\\n' | { while IFS= read -r file; do
-    rel="\${file#./}"
-    if [ -n "$glob" ]; then
-      case "$rel" in $glob) ;; *) continue ;; esac
-    fi
-    grep -I -n ${fallbackFlags} -- "$pattern" "$file" > "$tmp" 2>/dev/null
-    if [ -s "$tmp" ]; then
-      awk -v r="$rel" '{ print r ":" $0 }' "$tmp"
-    fi
-  done; } | { while IFS=: read -r rel line text; do
-    printf '%s\\0%s\\0%s\\0' "$rel" "$line" "$text"
-    count=$((count + 1))
-    [ "$count" -ge "$limit" ] && break
-  done; exit 0; }
+  file_candidates | tr '\\0' '\\n' | {
+    while IFS= read -r file; do
+      [ -n "$file" ] || continue
+      rel="\${file#./}"
+      if [ -n "$glob" ]; then
+        if [ "$glob" != "\${glob%/*}" ]; then gtarget="$rel"; else gtarget="\${rel##*/}"; fi
+        matched=0
+        case "$gtarget" in $glob) matched=1 ;; esac
+        if [ "$matched" -eq 0 ] && [ "$glob_zero" != "$glob" ]; then
+          case "$rel" in $glob_zero) matched=1 ;; esac
+        fi
+        [ "$matched" -eq 1 ] || continue
+      fi
+      rem=$((limit - count))
+      [ "$rem" -gt 0 ] || break
+      grep -I -n ${fallbackFlags} -- "$pattern" "$file" 2>/dev/null | head -n "$rem" > "$tmp" || true
+      if [ -s "$tmp" ]; then
+        while IFS= read -r matchline; do
+          line="\${matchline%%:*}"
+          text="\${matchline#*:}"
+          printf '%s\\0%s\\0%s\\0' "$rel" "$line" "$text"
+          count=$((count + 1))
+          [ "$count" -ge "$limit" ] && break 2
+        done < "$tmp"
+      fi
+    done
+    exit 0
+  }
+  rm -f "$tmp"
 fi
 exit 0
 `,
       { signal, timeoutSeconds: 60 },
       (output) => {
-        if (output.length < 2) {
+        if (output.length < 3 || output[2] !== 0) {
           throw new TruncatedControlOutputError("missing grep engine header");
         }
+        const engine = output[0];
+        const isFileRoot = output[1] === 0x46; // 'F'
+        const body = output.subarray(3);
         const resolveFull = (rel: string) => {
           const cleanRel = rel.replace(/\\/g, "/").replace(/^\.\//, "");
-          if (posix.basename(remotePath) === cleanRel && !remotePath.endsWith("/")) {
+          if (isFileRoot) {
             return remotePath;
           }
           return posix.resolve(remotePath, cleanRel);
         };
 
-        if (output.subarray(0, 2).equals(Buffer.from("R\0"))) {
+        if (engine === 0x52) {
+          // 'R' (ripgrep JSON stream)
           const matches: RemoteGrepMatch[] = [];
-          for (const line of output.subarray(2).toString("utf8").split("\n")) {
+          for (const line of body.toString("utf8").split("\n")) {
             if (!line.trim()) continue;
             let event: {
               type?: unknown;
@@ -741,17 +794,17 @@ exit 0
           return matches;
         }
 
-        const fields = splitNul(output.subarray(2));
+        const fields = splitNul(body);
         const matches: RemoteGrepMatch[] = [];
         for (let i = 0; i + 2 < fields.length; i += 3) {
-          const rel = fields[i]!.replace(/\\/g, "/");
+          const rel = fields[i]!.replace(/\\/g, "/").replace(/^\.\//, "");
           const lineNumber = Number(fields[i + 1]);
           if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
           matches.push({
             path: rel,
             fullPath: resolveFull(rel),
             lineNumber,
-            line: fields[i + 2]!,
+            line: fields[i + 2]!.replace(/\r$/, ""),
           });
         }
         return matches;

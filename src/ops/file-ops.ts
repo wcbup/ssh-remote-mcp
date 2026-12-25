@@ -6,6 +6,7 @@ import { resolveExplicitRemotePath } from "../config/target.js";
 import type { ConnectionPool, PooledConnection } from "../transport/pool.js";
 import {
   cleanupRemoteTempFallback,
+  isPreservedTempError,
   markSftpUnsupportedIfPermanent,
   runSftpRpc,
   sftpAtomicRename,
@@ -557,7 +558,7 @@ async function sftpWriteFileAtomic(
       await sftpCloseQuiet(sftp, handle);
       handleClosed = true;
     }
-    if (openDispatched) {
+    if (openDispatched && !isPreservedTempError(error)) {
       if (!signal?.aborted && sftpIsOpen(sftp)) {
         const unlinkErr = await sftpUnlinkAttempt(sftp, tmpSftp, 2_000);
         const code = (unlinkErr as (Error & { code?: number }) | null)?.code;

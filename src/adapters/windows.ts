@@ -87,6 +87,16 @@ function decodeUtf8Base64(value: string): string {
   return Buffer.from(value, "base64").toString("utf8");
 }
 
+function normalizeWildcardGlob(rawGlob: string): { primary: string; zeroDir: string } {
+  if (!rawGlob.trim()) return { primary: "", zeroDir: "" };
+  let g = rawGlob.replace(/\\/g, "/");
+  while (g.startsWith("./")) g = g.slice(2);
+  while (g.startsWith("**/")) g = g.slice(3);
+  if (!g || g === "**") return { primary: "*", zeroDir: "*" };
+  const zeroDir = g.replace(/\/\*\*\//g, "/");
+  return { primary: g, zeroDir };
+}
+
 function wrappedPowerShellScript(body: string): string {
   return `
 $ErrorActionPreference = 'Stop'
@@ -666,14 +676,17 @@ foreach ($entry in $di.EnumerateFileSystemInfos()) {
     signal?: AbortSignal,
   ): Promise<RemoteFindEntry[]> {
     const safeLimit = Math.max(1, Math.min(2_000, limit));
+    const normalizedGlob = normalizeWildcardGlob(pattern);
     return this.runFramedScript(
       `findEntries ${remotePath}`,
       `
 $root = [IO.Path]::GetFullPath(${utf8BytesExpression(remotePath)})
 if (-not [IO.Directory]::Exists($root)) { throw "Directory not found: $root" }
-$pattern = ${utf8BytesExpression(pattern.replace(/\\/g, "/"))}
+$pattern = ${utf8BytesExpression(normalizedGlob.primary)}
+$zeroPattern = ${utf8BytesExpression(normalizedGlob.zeroDir)}
 $matchPath = $pattern.Contains('/')
 $matcher = New-Object System.Management.Automation.WildcardPattern($pattern, [System.Management.Automation.WildcardOptions]::IgnoreCase)
+$zeroMatcher = $(if ($zeroPattern -ne $pattern) { New-Object System.Management.Automation.WildcardPattern($zeroPattern, [System.Management.Automation.WildcardOptions]::IgnoreCase) } else { $null })
 $stack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
 $stack.Push([IO.DirectoryInfo]::new($root))
 $count = 0
@@ -685,7 +698,7 @@ while ($stack.Count -gt 0 -and $count -lt ${safeLimit}) {
     if ($isDirectory -and ($entry.Name -eq '.git' -or $entry.Name -eq 'node_modules')) { continue }
     $relative = $entry.FullName.Substring($root.Length).TrimStart('\\', '/').Replace('\\', '/')
     $target = $(if ($matchPath) { $relative } else { $entry.Name })
-    if ($matcher.IsMatch($target)) {
+    if ($matcher.IsMatch($target) -or ($null -ne $zeroMatcher -and $zeroMatcher.IsMatch($relative))) {
       $kind = $(if ($isDirectory) { 'D' } else { 'F' })
       $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($relative))
       [Console]::Out.WriteLine("$kind\`t$encoded")
@@ -722,7 +735,9 @@ while ($stack.Count -gt 0 -and $count -lt ${safeLimit}) {
     signal?: AbortSignal,
   ): Promise<RemoteGrepMatch[]> {
     const safeLimit = Math.max(1, Math.min(2_000, options.limit));
-    const glob = options.glob?.replace(/\\/g, "/") ?? "";
+    const normalizedGlob = options.glob
+      ? normalizeWildcardGlob(options.glob)
+      : { primary: "", zeroDir: "" };
     return this.runFramedScript(
       `grep ${remotePath}`,
       `
@@ -733,9 +748,11 @@ $regexPattern = $(if (${options.literal ? "$true" : "$false"}) { [Regex]::Escape
 $regexOptions = [Text.RegularExpressions.RegexOptions]::CultureInvariant
 if (${options.ignoreCase ? "$true" : "$false"}) { $regexOptions = $regexOptions -bor [Text.RegularExpressions.RegexOptions]::IgnoreCase }
 $regex = [Regex]::new($regexPattern, $regexOptions)
-$glob = ${utf8BytesExpression(glob)}
+$glob = ${utf8BytesExpression(normalizedGlob.primary)}
+$zeroGlob = ${utf8BytesExpression(normalizedGlob.zeroDir)}
 $matchPath = $glob.Contains('/')
 $globMatcher = $(if ($glob) { New-Object System.Management.Automation.WildcardPattern($glob, [System.Management.Automation.WildcardOptions]::IgnoreCase) } else { $null })
+$zeroGlobMatcher = $(if ($glob -and $zeroGlob -ne $glob) { New-Object System.Management.Automation.WildcardPattern($zeroGlob, [System.Management.Automation.WildcardOptions]::IgnoreCase) } else { $null })
 $files = New-Object 'System.Collections.Generic.Stack[System.IO.FileInfo]'
 if ([IO.File]::Exists($root)) {
   $files.Push([IO.FileInfo]::new($root))
@@ -763,7 +780,7 @@ while ($files.Count -gt 0 -and $count -lt ${safeLimit}) {
   $file = $files.Pop()
   $relative = $file.FullName.Substring($searchRoot.Length).TrimStart('\\', '/').Replace('\\', '/')
   $target = $(if ($matchPath) { $relative } else { $file.Name })
-  if ($null -ne $globMatcher -and -not $globMatcher.IsMatch($target)) { continue }
+  if ($null -ne $globMatcher -and -not ($globMatcher.IsMatch($target) -or ($null -ne $zeroGlobMatcher -and $zeroGlobMatcher.IsMatch($relative)))) { continue }
   $lineNumber = 0
   try {
     foreach ($text in [IO.File]::ReadLines($file.FullName)) {

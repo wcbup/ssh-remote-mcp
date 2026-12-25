@@ -8,6 +8,7 @@ import type { SFTPWrapper, Stats } from "ssh2";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { UnixAdapter } from "../src/adapters/unix.js";
 import { WindowsAdapter } from "../src/adapters/windows.js";
+import { classifyError } from "../src/errors.js";
 import { editRemoteFile, readRemoteFile, writeRemoteFile } from "../src/ops/file-ops.js";
 import { sftpAtomicRename } from "../src/ops/transfer.js";
 import { createSshTransport } from "../src/transport/factory.js";
@@ -267,6 +268,11 @@ function createInMemorySftp(options: {
   maxReadSliceBytes?: number;
   umask?: number;
   supportPosixRename?: boolean;
+  /** Simulate Go pkg/sftp proxy advertising posix-rename@openssh.com="1" but failing with SSH_FX_FAILURE when dst exists. */
+  posixRenameFailsWhenDstExists?: boolean;
+  failUnlinkError?: { message: string; code: number };
+  failRenameAfterUnlinkError?: Error;
+  onPosixRename?: () => void;
   onRead?: (path: string, position: number, len: number) => void;
   delayOpenWriteMs?: number;
 }): {
@@ -276,6 +282,7 @@ function createInMemorySftp(options: {
   const maxSlice = options.maxReadSliceBytes ?? 32_768;
   const umask = options.umask ?? 0o022;
   let nextHandle = 1;
+  let unlinkedAny = false;
   const handles = new Map<string, { path: string; flags: number }>();
 
   const resolveEntry = (p: string): { path: string; entry: InMemorySftpEntry } | null => {
@@ -472,6 +479,10 @@ function createInMemorySftp(options: {
     },
     // Standard SFTPv3 rename MUST fail when destination already exists!
     rename(src: string, dst: string, cb: (err?: Error | null) => void) {
+      if (unlinkedAny && options.failRenameAfterUnlinkError) {
+        queueMicrotask(() => cb(options.failRenameAfterUnlinkError));
+        return;
+      }
       const entry = options.files.get(src);
       if (!entry) {
         queueMicrotask(() => cb(Object.assign(new Error("No such file"), { code: 2 })));
@@ -486,6 +497,7 @@ function createInMemorySftp(options: {
       queueMicrotask(() => cb(null));
     },
     ext_openssh_rename(src: string, dst: string, cb: (err?: Error | null) => void) {
+      options.onPosixRename?.();
       if (options.supportPosixRename === false) {
         throw new Error("Server does not support this extended request");
       }
@@ -494,17 +506,36 @@ function createInMemorySftp(options: {
         queueMicrotask(() => cb(Object.assign(new Error("No such file"), { code: 2 })));
         return true;
       }
+      if (options.posixRenameFailsWhenDstExists && options.files.has(dst)) {
+        queueMicrotask(() =>
+          cb(Object.assign(new Error('sftp: "Failure" (SSH_FX_FAILURE)'), { code: 4 })),
+        );
+        return true;
+      }
       options.files.delete(src);
       options.files.set(dst, entry);
       queueMicrotask(() => cb(null));
       return true;
     },
     unlink(path: string, cb: (err?: Error | null) => void) {
+      if (options.failUnlinkError && !path.includes(".ssh-mcp-tmp.")) {
+        queueMicrotask(() =>
+          cb(
+            Object.assign(new Error(options.failUnlinkError!.message), {
+              code: options.failUnlinkError!.code,
+            }),
+          ),
+        );
+        return;
+      }
       if (!options.files.has(path)) {
         queueMicrotask(() => cb(Object.assign(new Error("No such file"), { code: 2 })));
         return;
       }
       options.files.delete(path);
+      if (!path.includes(".ssh-mcp-tmp.")) {
+        unlinkedAny = true;
+      }
       queueMicrotask(() => cb(null));
     },
     close(handle: Buffer, cb: (err?: Error | null) => void) {
@@ -843,6 +874,132 @@ describe("SFTP-first file operations (ssh_read / ssh_write / ssh_edit)", () => {
       const uncRead = await readRemoteFile(winConn, { path: "\\\\fileserver\\share\\cfg.ini" });
       expect(uncRead.content).toContain("unc=ok");
       expect(winAdapterStat).toHaveBeenCalledTimes(1);
+    } finally {
+      await pool.dispose();
+    }
+  });
+
+  it("falls back cleanly when Go SFTP proxy advertises posix-rename@openssh.com but returns SSH_FX_FAILURE on overwrite, and preserves temp file if post-unlink rename fails", async () => {
+    const pool = new ConnectionPool();
+    try {
+      const files = new Map<string, InMemorySftpEntry>([
+        ["/app", { content: Buffer.alloc(0), mode: 0o040755, isDir: true }],
+        [
+          "/app/serve_realtime_ws.py",
+          { content: Buffer.from("print('v1')\n", "utf8"), mode: 0o100755 },
+        ],
+      ]);
+
+      let posixRenameAttempts = 0;
+      const goProxySftp = createInMemorySftp({
+        files,
+        posixRenameFailsWhenDstExists: true,
+        onPosixRename: () => {
+          posixRenameAttempts++;
+        },
+      });
+      const adapterSpy = {
+        stat: vi.fn(),
+        readFileRaw: vi.fn(),
+        writeFileAtomic: vi.fn(),
+      } as unknown as PooledConnection["adapter"];
+
+      const conn = makeMockPooledConnection({
+        withSftp: async (fn) => fn(goProxySftp.sftp),
+        adapterSpy,
+      });
+
+      // 1. Overwriting existing file via ssh_write succeeds despite posix-rename SSH_FX_FAILURE!
+      const w1 = await writeRemoteFile(pool, conn, {
+        path: "/app/serve_realtime_ws.py",
+        content: "print('v2-overwritten')\n",
+        overwrite: true,
+      });
+      expect(w1.created).toBe(false);
+      expect(files.get("/app/serve_realtime_ws.py")?.content.toString("utf8")).toBe(
+        "print('v2-overwritten')\n",
+      );
+      // Preserves executable 0755 mode and leaves no temp artifacts
+      expect((files.get("/app/serve_realtime_ws.py")!.mode & 0o7777)).toBe(0o755);
+      expect([...files.keys()].filter((k) => k.includes(".ssh-mcp-tmp."))).toEqual([]);
+      expect(posixRenameAttempts).toBe(1);
+
+      // 2. Subsequent overwrite on the same SFTPWrapper instance (e.g. batch directory upload) skips doomed posix-rename (cached per SFTPWrapper)!
+      const e1 = await editRemoteFile(pool, conn, {
+        path: "/app/serve_realtime_ws.py",
+        edits: [{ old_text: "v2-overwritten", new_text: "v3-edited" }],
+      });
+      expect(e1.changed).toBe(true);
+      expect(files.get("/app/serve_realtime_ws.py")?.content.toString("utf8")).toBe(
+        "print('v3-edited')\n",
+      );
+      expect(posixRenameAttempts).toBe(1);
+
+      // 3. If unlink(dst) fails (e.g. locked file / EACCES), dst stays untouched and tmp IS cleaned up
+      const lockedFiles = new Map<string, InMemorySftpEntry>([
+        ["/app", { content: Buffer.alloc(0), mode: 0o040755, isDir: true }],
+        ["/app/locked.py", { content: Buffer.from("original-safe\n", "utf8"), mode: 0o100644 }],
+      ]);
+      const lockedSftp = createInMemorySftp({
+        files: lockedFiles,
+        posixRenameFailsWhenDstExists: true,
+        failUnlinkError: { message: "Permission denied", code: 3 },
+      });
+      const lockedConn = makeMockPooledConnection({
+        withSftp: async (fn) => fn(lockedSftp.sftp),
+        adapterSpy,
+      });
+      await expect(
+        writeRemoteFile(pool, lockedConn, {
+          path: "/app/locked.py",
+          content: "should-not-replace\n",
+          overwrite: true,
+        }),
+      ).rejects.toThrow(/SFTP operation 'unlink' failed: Permission denied/);
+      expect(lockedFiles.get("/app/locked.py")?.content.toString("utf8")).toBe("original-safe\n");
+      expect([...lockedFiles.keys()].filter((k) => k.includes(".ssh-mcp-tmp."))).toEqual([]);
+
+      // 4. Zero-data-loss safeguard: if unlink(dst) succeeded and final rename(tmp, dst) fails,
+      // tmp MUST NOT be unlinked and its preserved path MUST be reported as REMOTE_ERROR!
+      const disasterFiles = new Map<string, InMemorySftpEntry>([
+        ["/app", { content: Buffer.alloc(0), mode: 0o040755, isDir: true }],
+        ["/app/critical.py", { content: Buffer.from("old-v1\n", "utf8"), mode: 0o100644 }],
+      ]);
+      const disasterSftp = createInMemorySftp({
+        files: disasterFiles,
+        posixRenameFailsWhenDstExists: true,
+        failRenameAfterUnlinkError: Object.assign(new Error("Failure"), { code: 4 }),
+      });
+      const cleanupExecSpy = vi.fn(async () => ({
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.alloc(0),
+        exitCode: 0,
+      }));
+      const disasterConn = makeMockPooledConnection({
+        withSftp: async (fn) => fn(disasterSftp.sftp),
+        adapterSpy,
+      });
+      disasterConn.client.run = cleanupExecSpy;
+
+      let caughtErr: unknown;
+      try {
+        await writeRemoteFile(pool, disasterConn, {
+          path: "/app/critical.py",
+          content: "precious-new-v2\n",
+          overwrite: true,
+        });
+      } catch (err) {
+        caughtErr = err;
+      }
+      expect(caughtErr).toBeInstanceOf(Error);
+      expect(classifyError(caughtErr)).toBe("REMOTE_ERROR");
+      const preservedKeys = [...disasterFiles.keys()].filter((k) => k.includes(".ssh-mcp-tmp."));
+      expect(preservedKeys).toHaveLength(1);
+      expect((caughtErr as Error).message).toContain(preservedKeys[0]!);
+      expect(disasterFiles.get(preservedKeys[0]!)?.content.toString("utf8")).toBe(
+        "precious-new-v2\n",
+      );
+      expect(cleanupExecSpy).not.toHaveBeenCalled();
     } finally {
       await pool.dispose();
     }

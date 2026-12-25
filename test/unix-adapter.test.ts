@@ -19,11 +19,14 @@ function toPosixPath(winOrPosix: string): string {
 }
 
 /** Local POSIX sh executor backed by real sh/bash (Git Bash on Windows, /bin/sh on Unix). */
-function createLocalPosixExecutor(): SshExecutor {
+function createLocalPosixExecutor(opts: { hideRipgrep?: boolean } = {}): SshExecutor {
   const shBin = process.platform === "win32" ? GIT_SH : "/bin/sh";
   const run = (command: string, options: SshRunOptions = {}): Promise<SshRunResult> => {
+    const effectiveCmd = opts.hideRipgrep
+      ? command.replace(/\bcommand -v rg\b/g, "command -v __ssh_mcp_no_rg__")
+      : command;
     return new Promise((resolvePromise, reject) => {
-      const child = spawn(shBin, ["-c", command], {
+      const child = spawn(shBin, ["-c", effectiveCmd], {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       });
@@ -199,5 +202,121 @@ describe.skipIf(!HAS_POSIX_SH)("UnixAdapter (real POSIX sh / bash)", () => {
     const good = await adapter.exec("pwd -P", `${tmpPosixDir}/pkg`);
     expect(good.exitCode).toBe(0);
     expect(good.stdout.trim()).toContain("/pkg");
+  });
+
+  it("handles ERE regex alternation, leading colons, CRLF, nested globs without rg, and searches gitignored dirs even when rg is installed", async () => {
+    const noRgAdapter = new UnixAdapter(createLocalPosixExecutor({ hideRipgrep: true }), "sh");
+
+    const repoWin = join(tmpWinDir, "miniconda_repo");
+    const repoPosix = `${tmpPosixDir}/miniconda_repo`;
+    const vadDirWin = join(
+      repoWin,
+      "envs",
+      "funasr-nano-ws",
+      "lib",
+      "site-packages",
+      "fsmn_vad_streaming",
+    );
+    mkdirSync(join(repoWin, ".git"), { recursive: true });
+    mkdirSync(vadDirWin, { recursive: true });
+    mkdirSync(join(repoWin, "logs"), { recursive: true });
+
+    // Parent .gitignore ignores envs/, site-packages/, logs/, and *.log
+    writeFileSync(join(repoWin, ".gitignore"), "envs/\nsite-packages/\nlogs/\n*.log\n", "utf8");
+
+    const modelPyWin = join(vadDirWin, "model.py");
+    const modelPyPosix = `${repoPosix}/envs/funasr-nano-ws/lib/site-packages/fsmn_vad_streaming/model.py`;
+    writeFileSync(
+      modelPyWin,
+      [
+        "class FsmnVADStreaming:",
+        "    max_end_sil = 800",
+        "    speech_noise_thres = 0.6",
+        "    :param dynamic: ::1 colon-prefixed line",
+        "    literal_expr = 'a|b+c?(d)'",
+      ].join("\r\n") + "\r\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(repoWin, "logs", "openai_http_ws.log"),
+      "::1 websocket_ready speech_noise_thres=0.6\n",
+      "utf8",
+    );
+    // Edge case: child file sharing the exact same basename as its parent directory
+    mkdirSync(join(repoWin, "dup"), { recursive: true });
+    writeFileSync(join(repoWin, "dup", "dup"), "speech_noise_thres_dup=1\n", "utf8");
+
+    for (const activeAdapter of [adapter, noRgAdapter]) {
+      // 1. Single-file ERE alternation (req-0d6388 regression: previously returned 0 without rg!)
+      const singleFileMatches = await activeAdapter.grep(
+        modelPyPosix,
+        "max_end_sil|speech_noise_thres|dynamic",
+        { limit: 20 },
+      );
+      expect(singleFileMatches).toHaveLength(3);
+      expect(singleFileMatches.map((m) => m.lineNumber)).toEqual([2, 3, 4]);
+      expect(singleFileMatches.every((m) => m.fullPath === modelPyPosix)).toBe(true);
+      // CRLF `\r` must be stripped and leading colons in matched line must be preserved verbatim!
+      expect(singleFileMatches[2]!.line).toBe("    :param dynamic: ::1 colon-prefixed line");
+
+      // 2. Directory ERE alternation inside gitignored subdirectories (req-dcd1d7 + rg --no-ignore)
+      const dirMatches = await activeAdapter.grep(
+        repoPosix,
+        "max_end_sil|speech_noise_thres|websocket_ready",
+        { limit: 50 },
+      );
+      expect(dirMatches.length).toBe(4);
+      const logMatch = dirMatches.find((m) => m.path.endsWith("openai_http_ws.log"));
+      expect(logMatch).toBeDefined();
+      expect(logMatch!.line).toBe("::1 websocket_ready speech_noise_thres=0.6");
+
+      // 3. Directory root with child sharing parent's basename resolves fullPath accurately
+      const dupMatches = await activeAdapter.grep(`${repoPosix}/dup`, "speech_noise_thres_dup", {
+        limit: 10,
+      });
+      expect(dupMatches).toHaveLength(1);
+      expect(dupMatches[0]!.fullPath).toBe(`${repoPosix}/dup/dup`);
+
+      // 4. literal: true treats `|`, `+`, `?`, `()` as fixed characters
+      const litMatches = await activeAdapter.grep(modelPyPosix, "a|b+c?(d)", {
+        literal: true,
+        limit: 10,
+      });
+      expect(litMatches).toHaveLength(1);
+      expect(litMatches[0]!.lineNumber).toBe(5);
+
+      // 5. Glob filters (`**/*.py` and bare filename `model.py`) work across both rg and POSIX sh fallback
+      const globRecursive = await activeAdapter.grep(repoPosix, "speech_noise_thres", {
+        glob: "**/*.py",
+        limit: 20,
+      });
+      expect(globRecursive.map((m) => m.fullPath)).toEqual([modelPyPosix]);
+
+      const globBasename = await activeAdapter.grep(repoPosix, "speech_noise_thres", {
+        glob: "model.py",
+        limit: 20,
+      });
+      expect(globBasename.map((m) => m.fullPath)).toEqual([modelPyPosix]);
+
+      // Mid-path `/**/` glob matches 0 intermediate subdirs (`logs/**/*.log` -> `logs/openai_http_ws.log`)!
+      const globZeroSubdir = await activeAdapter.grep(repoPosix, "websocket_ready", {
+        glob: "logs/**/*.log",
+        limit: 20,
+      });
+      expect(globZeroSubdir).toHaveLength(1);
+      expect(globZeroSubdir[0]!.path).toBe("logs/openai_http_ws.log");
+
+      // 6. findEntries finds files inside gitignored folders and supports `**/*.py` & `logs/**/*.log`
+      const foundPy = await activeAdapter.findEntries(repoPosix, "**/*.py", 50);
+      expect(foundPy.map((e) => e.path)).toContain(
+        "envs/funasr-nano-ws/lib/site-packages/fsmn_vad_streaming/model.py",
+      );
+      const foundLogs = await activeAdapter.findEntries(repoPosix, "logs/**/*.log", 50);
+      expect(foundLogs.map((e) => e.path)).toContain("logs/openai_http_ws.log");
+      const foundAll = await activeAdapter.findEntries(repoPosix, "**", 50);
+      expect(foundAll.length).toBeGreaterThanOrEqual(3);
+      const foundSlash = await activeAdapter.findEntries(repoPosix, "**/", 50);
+      expect(foundSlash.length).toBeGreaterThanOrEqual(3);
+    }
   });
 });

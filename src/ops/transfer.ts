@@ -406,6 +406,19 @@ export async function sftpMkdirRecursive(
   }
 }
 
+export function isPreservedTempError(error: unknown): boolean {
+  return Boolean(
+    error
+      && typeof error === "object"
+      && (error as { preserveTempFile?: unknown }).preserveTempFile === true,
+  );
+}
+
+type SftpWithRenameFlags = SFTPWrapper & {
+  ext_openssh_rename?: (src: string, dest: string, cb: (err?: Error | null) => void) => boolean;
+  _sshMcpDisablePosixRename?: boolean;
+};
+
 export async function sftpAtomicRename(
   sftp: SFTPWrapper,
   tmpSftp: string,
@@ -424,18 +437,18 @@ export async function sftpAtomicRename(
     }
   }
 
-  // Prefer OpenSSH's atomic posix-rename@openssh.com extension when available.
-  const extRename = (sftp as SFTPWrapper & {
-    ext_openssh_rename?: (src: string, dest: string, cb: (err?: Error | null) => void) => boolean;
-  }).ext_openssh_rename;
-
-  if (typeof extRename === "function") {
+  // Prefer OpenSSH's atomic posix-rename@openssh.com extension when available and working.
+  // Note: Go SFTP gateways built on github.com/pkg/sftp advertise posix-rename@openssh.com="1"
+  // in SSH_FXP_VERSION by default, yet often map PosixRename to non-overwriting SFTPv3 RENAME
+  // (returning SSH_FX_FAILURE code=4 when dstSftp already exists).
+  const sftpExt = sftp as SftpWithRenameFlags;
+  if (typeof sftpExt.ext_openssh_rename === "function" && !sftpExt._sshMcpDisablePosixRename) {
     try {
       await runSftpRpc<void>(
         sftp,
         "posix-rename",
         (cb) => {
-          extRename.call(sftp, tmpSftp, dstSftp, cb);
+          sftpExt.ext_openssh_rename!.call(sftp, tmpSftp, dstSftp, cb);
         },
         { signal },
       );
@@ -445,10 +458,25 @@ export async function sftpAtomicRename(
       const msg = err instanceof Error ? err.message : String(err);
       const isExtUnsupported =
         code === 8 || /does not support this extended request|op_unsupported|unsupported/i.test(msg);
-      if (!isExtUnsupported || isNonFallbackRpcError(err) || !sftpIsOpen(sftp) || signal?.aborted) {
+      const isFallbackEligibleStatus =
+        isExtUnsupported
+        || code === 4
+        || code === 11
+        || /\bSSH_FX_FAILURE\b|file already exists/i.test(msg);
+      const isHardDeny =
+        code === 2 || code === 3 || /no such file|permission denied/i.test(msg);
+
+      if (
+        isHardDeny
+        || !isFallbackEligibleStatus
+        || isNonFallbackRpcError(err)
+        || !sftpIsOpen(sftp)
+        || signal?.aborted
+      ) {
         throw wrapSftpError("posix-rename", err);
       }
-      // Extension unsupported by server; fall through to standard SFTP rename.
+      // Disable posix-rename for the rest of this SFTP session and fall through to SFTPv3 overwrite.
+      sftpExt._sshMcpDisablePosixRename = true;
     }
   }
 
@@ -468,25 +496,65 @@ export async function sftpAtomicRename(
     ) {
       throw wrapSftpError("rename", err);
     }
-    // Verify tmpSftp still exists before unlinking dstSftp on non-OpenSSH SFTPv3 servers.
+
+    // Verify tmpSftp genuinely exists before touching dstSftp (prevents deleting dstSftp if a
+    // non-standard server returned SSH_FX_FAILURE instead of NO_SUCH_FILE for a missing tmp).
     const tmpStillPresent = await sftpLstat(sftp, tmpSftp, signal).catch(() => null);
     if (!tmpStillPresent) {
       throw wrapSftpError("rename", err);
     }
-    try {
-      await runSftpRpc<void>(sftp, "unlink", (cb) => sftp.unlink(dstSftp, cb), { signal });
-    } catch (unlinkErr) {
-      if (isNonFallbackRpcError(unlinkErr) || !sftpIsOpen(sftp) || signal?.aborted) {
-        throw wrapSftpError("unlink", unlinkErr);
-      }
-      // Destination may already be absent; continue to final rename attempt.
+
+    const dstLstat = await sftpLstat(sftp, dstSftp, signal);
+    if (dstLstat?.isDir && !dstLstat.isSymbolicLink) {
+      throw new Error(`Target path is a directory: ${dstSftp}`);
     }
+
+    let dstRemoved = dstLstat === null;
+    if (!dstRemoved) {
+      try {
+        await runSftpRpc<void>(sftp, "unlink", (cb) => sftp.unlink(dstSftp, cb), { signal });
+        dstRemoved = true;
+      } catch (unlinkErr) {
+        const uCode = (unlinkErr as Error & { code?: number }).code;
+        const uMsg = unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr);
+        if (
+          uCode === 2
+          || (/no such file/i.test(uMsg)
+            && !isNonFallbackRpcError(unlinkErr)
+            && sftpIsOpen(sftp)
+            && !signal?.aborted)
+        ) {
+          dstRemoved = true;
+        } else {
+          // Destination could not be unlinked (e.g. locked/immutable/EACCES) and remains intact.
+          throw wrapSftpError("unlink", unlinkErr);
+        }
+      }
+    }
+
     try {
       await runSftpRpc<void>(sftp, "rename", (cb) => sftp.rename(tmpSftp, dstSftp, cb), {
         signal,
       });
     } catch (retryErr) {
-      throw wrapSftpError("rename", retryErr);
+      const wrapped = wrapSftpError("rename", retryErr);
+      if (!dstRemoved) {
+        throw wrapped;
+      }
+      // Zero-data-loss safeguard: dstSftp has already been unlinked, so tmpSftp is now the sole
+      // surviving copy on disk. Mark preserveTempFile=true so outer catch blocks do not delete it.
+      const preserveMsg = /^aborted$/i.test(wrapped.message.trim())
+        ? `Request cancelled by MCP client after unlinking existing destination; new content preserved at ${tmpSftp}`
+        : `${wrapped.message} (existing destination was already unlinked; new content preserved at ${tmpSftp})`;
+      if (wrapped instanceof InFlightTransportError) {
+        throw Object.assign(new InFlightTransportError(preserveMsg, { cause: retryErr }), {
+          preserveTempFile: true as const,
+        });
+      }
+      throw Object.assign(new Error(preserveMsg, { cause: retryErr }), {
+        code: (wrapped as Error & { code?: number | string }).code,
+        preserveTempFile: true as const,
+      });
     }
   }
 }
@@ -928,10 +996,12 @@ async function sftpUploadSingleFile(
       : undefined;
     return { bytes: res.bytes, sha256 };
   } catch (error) {
-    if (terminatedChannel || options.signal?.aborted || !sftpIsOpen(sftp)) {
-      options.onOrphanedRemoteTemp?.(tmpSftp);
-    } else {
-      await sftpUnlinkQuiet(sftp, tmpSftp);
+    if (!isPreservedTempError(error)) {
+      if (terminatedChannel || options.signal?.aborted || !sftpIsOpen(sftp)) {
+        options.onOrphanedRemoteTemp?.(tmpSftp);
+      } else {
+        await sftpUnlinkQuiet(sftp, tmpSftp);
+      }
     }
     throw error;
   }
