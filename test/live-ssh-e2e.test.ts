@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -130,8 +132,17 @@ function attachRealSftp(acceptSftp: () => ssh2.SFTPWrapper, control: SftpFaultCo
   });
   sftp.on("LSTAT", (reqid, path) => {
     try {
-      const st = statSync(fromSftpPath(path));
+      const st = lstatSync(fromSftpPath(path));
       sftp.attrs(reqid, attrsFromStat(st));
+    } catch {
+      sftp.status(reqid, STATUS_CODE.NO_SUCH_FILE);
+    }
+  });
+  sftp.on("REALPATH", (reqid, path) => {
+    try {
+      const real = realpathSync(fromSftpPath(path));
+      const sftpFormatted = IS_WIN ? `/${real.replace(/\\/g, "/")}` : real;
+      sftp.name(reqid, [{ filename: sftpFormatted, longname: sftpFormatted, attrs: {} as never }]);
     } catch {
       sftp.status(reqid, STATUS_CODE.NO_SUCH_FILE);
     }
@@ -177,8 +188,9 @@ function attachRealSftp(acceptSftp: () => ssh2.SFTPWrapper, control: SftpFaultCo
       const read = (flags & OPEN_MODE.READ) !== 0;
       const trunc = (flags & OPEN_MODE.TRUNC) !== 0;
       const creat = (flags & OPEN_MODE.CREAT) !== 0;
-      if (write && read) nodeFlags = trunc ? "w+" : creat ? "a+" : "r+";
-      else if (write) nodeFlags = trunc || creat ? "w" : "r+";
+      const excl = (flags & OPEN_MODE.EXCL) !== 0;
+      if (write && read) nodeFlags = trunc ? "w+" : creat ? (excl ? "wx+" : "a+") : "r+";
+      else if (write) nodeFlags = creat && excl ? "wx" : trunc || creat ? "w" : "r+";
       const fd = openSync(native, nodeFlags);
       const handle = makeHandle();
       openFiles.set(keyOf(handle), { fd, path: native });
@@ -187,8 +199,15 @@ function attachRealSftp(acceptSftp: () => ssh2.SFTPWrapper, control: SftpFaultCo
       sftp.status(reqid, STATUS_CODE.FAILURE);
     }
   });
-  sftp.on("SETSTAT", (reqid) => {
-    sftp.status(reqid, STATUS_CODE.OK);
+  sftp.on("SETSTAT", (reqid, path, attrs) => {
+    try {
+      if (attrs && typeof attrs.mode === "number") {
+        chmodSync(fromSftpPath(path), attrs.mode & 0o7777);
+      }
+      sftp.status(reqid, STATUS_CODE.OK);
+    } catch {
+      sftp.status(reqid, STATUS_CODE.FAILURE);
+    }
   });
   sftp.on("FSETSTAT", (reqid) => {
     sftp.status(reqid, STATUS_CODE.OK);
@@ -1069,7 +1088,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     expect(readFileSync(localPipeDl).equals(binData)).toBe(true);
   });
 
-  it("supports multi-hop ProxyJump through a real bastion SSH2 server", async () => {
+  it("supports multi-hop ProxyJump through a real bastion SSH2 server (including concurrent SFTP ssh_read and no-SFTP fallback)", async () => {
     const res = await mcpClient.callTool({
       name: "ssh_exec",
       arguments: {
@@ -1080,7 +1099,59 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     });
     expect(res.isError).not.toBe(true);
     expect(getText(res as never)).toContain("THROUGH_BASTION_OK");
-  });
+
+    // 8 concurrent ssh_read calls over ProxyJump (regression for multi-read over ProxyJump)
+    const jumpReadA = join(remoteSandbox, "proxyjump-readme.md");
+    const jumpReadB = join(remoteSandbox, "proxyjump-ws.log");
+    const bodyA = Array.from({ length: 325 }, (_, i) => `readme-line-${i + 1}-${"x".repeat(16)}`).join("\n") + "\n";
+    const bodyB = Array.from({ length: 35 }, (_, i) => `ws-log-line-${i + 1}-${"y".repeat(100)}`).join("\n") + "\n";
+    writeFileSync(jumpReadA, bodyA, "utf8");
+    writeFileSync(jumpReadB, bodyB, "utf8");
+
+    const parallelReads = await Promise.all([
+      mcpClient.callTool({ name: "ssh_read", arguments: { target: "via-jump", path: jumpReadA } }),
+      mcpClient.callTool({ name: "ssh_read", arguments: { target: "via-jump", path: jumpReadB } }),
+      mcpClient.callTool({ name: "ssh_read", arguments: { target: "via-jump", path: jumpReadA } }),
+      mcpClient.callTool({ name: "ssh_read", arguments: { target: "via-jump", path: jumpReadB } }),
+      mcpClient.callTool({ name: "ssh_read", arguments: { target: "via-jump", path: jumpReadA } }),
+      mcpClient.callTool({ name: "ssh_read", arguments: { target: "via-jump", path: jumpReadB } }),
+    ]);
+    for (let idx = 0; idx < parallelReads.length; idx++) {
+      const r = parallelReads[idx]!;
+      expect(r.isError, getText(r as never)).not.toBe(true);
+      const expectedBytes = Buffer.byteLength(idx % 2 === 0 ? bodyA : bodyB, "utf8");
+      const expectedLines = idx % 2 === 0 ? 325 : 35;
+      expect(getText(r as never)).toContain(`Lines: 1-${expectedLines} of ${expectedLines} | Size: ${expectedBytes} bytes`);
+    }
+
+    // Host with SFTP disabled (nosftp-pw) transparently falls back to framed shell adapter for ssh_write/ssh_read/ssh_edit
+    const noSftpTextPath = join(remoteSandbox, "nosftp-fallback.conf");
+    const nsWrite = await mcpClient.callTool({
+      name: "ssh_write",
+      arguments: {
+        target: "nosftp-pw",
+        path: noSftpTextPath,
+        content: "alpha=1\nkey=before\nomega=9\n",
+      },
+    });
+    expect(nsWrite.isError, getText(nsWrite as never)).not.toBe(true);
+    const nsRead = await mcpClient.callTool({
+      name: "ssh_read",
+      arguments: { target: "nosftp-pw", path: noSftpTextPath },
+    });
+    expect(nsRead.isError, getText(nsRead as never)).not.toBe(true);
+    expect(getText(nsRead as never)).toContain("2: key=before");
+    const nsEdit = await mcpClient.callTool({
+      name: "ssh_edit",
+      arguments: {
+        target: "nosftp-pw",
+        path: noSftpTextPath,
+        edits: [{ old_text: "key=before", new_text: "key=after" }],
+      },
+    });
+    expect(nsEdit.isError, getText(nsEdit as never)).not.toBe(true);
+    expect(readFileSync(noSftpTextPath, "utf8")).toBe("alpha=1\nkey=after\nomega=9\n");
+  }, 25_000);
 
   it("runs ProxyCommand natively over persistent ssh2 with parallel calls and SFTP", async () => {
     const connRes = await mcpClient.callTool({

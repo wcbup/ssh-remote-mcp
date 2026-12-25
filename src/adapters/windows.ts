@@ -25,6 +25,25 @@ import type {
 
 const WINDOWS_SHELL_COMPLETION_GRACE_MS = 100;
 const WINDOWS_SHELL_COMPLETION_PREFIX = "SSH_MCP_WIN_DONE";
+const MAX_TRUNCATION_RETRY_ATTEMPTS = 3;
+
+class TruncatedControlOutputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TruncatedControlOutputError";
+  }
+}
+
+function buildEofSentinel(token: string): Buffer {
+  return Buffer.from(`\u001eSSH_MCP_EOF\u001f${token}\u001e`, "utf8");
+}
+
+function stripTrailingEofSentinel(stdout: Buffer, sentinel: Buffer): Buffer | undefined {
+  if (stdout.length < sentinel.length) return undefined;
+  const payloadEnd = stdout.length - sentinel.length;
+  if (!stdout.subarray(payloadEnd).equals(sentinel)) return undefined;
+  return stdout.subarray(0, payloadEnd);
+}
 
 function powerShellExecutable(shell: RemoteShell): string {
   if (shell === "pwsh") return "pwsh.exe";
@@ -279,32 +298,85 @@ export class WindowsAdapter implements RemoteAdapter {
     );
   }
 
+  private async runFramedScript<T>(
+    label: string,
+    script: string,
+    options: SshRunOptions,
+    parse: (payload: Buffer) => T,
+    onFinalTruncationError?: (lastRawBytes: number) => Error,
+  ): Promise<T> {
+    let lastRawBytes = 0;
+    for (let attempt = 1; attempt <= MAX_TRUNCATION_RETRY_ATTEMPTS; attempt++) {
+      if (options.signal?.aborted) throw new Error("aborted");
+      const token = randomBytes(12).toString("hex");
+      const sentinel = buildEofSentinel(token);
+      const drainHold = attempt > 1 ? "\nStart-Sleep -Milliseconds 50" : "";
+      const framedBody = `
+& {
+${script}
+}
+[Console]::Out.Flush()
+$__e = [Text.Encoding]::UTF8.GetBytes(([char]30 + 'SSH_MCP_EOF' + [char]31 + '${token}' + [char]30))
+$__o = [Console]::OpenStandardOutput()
+$__o.Write($__e, 0, $__e.Length)
+$__o.Flush()${drainHold}
+`;
+      const res = await this.runScript(framedBody, options, true);
+      const stripped = stripTrailingEofSentinel(res.stdout, sentinel);
+      if (stripped === undefined) {
+        lastRawBytes = res.stdout.length;
+        continue;
+      }
+      try {
+        return parse(stripped);
+      } catch (err) {
+        if (err instanceof TruncatedControlOutputError) {
+          lastRawBytes = stripped.length;
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (onFinalTruncationError) {
+      throw onFinalTruncationError(lastRawBytes);
+    }
+    throw new Error(
+      `Remote control output was truncated before completion (${label}, received ${lastRawBytes} bytes without EOF frame)`,
+    );
+  }
+
   async inspectEnvironment(): Promise<RemoteEnvironment> {
-    const body = `
+    for (let attempt = 1; attempt <= MAX_TRUNCATION_RETRY_ATTEMPTS; attempt++) {
+      const drainHold = attempt > 1 ? "\nStart-Sleep -Milliseconds 50" : "";
+      const body = `
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'PowerShell is not running on Windows' }
 $homePath = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
 $frame = ([char]30 + 'SSH_MCP_WIN_ENV' + [char]31 + $homePath + [char]30)
 $bytes = [Text.Encoding]::UTF8.GetBytes($frame)
 $stdout = [Console]::OpenStandardOutput()
 $stdout.Write($bytes, 0, $bytes.Length)
+$stdout.Flush()${drainHold}
 `;
-    const probe = await this.executor.runChecked(
-      buildPowerShellInvocation(this.shell, wrappedPowerShellScript(body)),
-      { timeoutSeconds: 15 },
-    );
-    const payload = parseFrame(probe.stdout.toString("utf8"), "SSH_MCP_WIN_ENV");
-    if (!payload) {
-      throw new Error("Could not determine remote Windows user profile directory");
+      const probe = await this.executor.runChecked(
+        buildPowerShellInvocation(this.shell, wrappedPowerShellScript(body)),
+        { timeoutSeconds: 15 },
+      );
+      const payload = parseFrame(probe.stdout.toString("utf8"), "SSH_MCP_WIN_ENV");
+      if (payload) {
+        return {
+          platform: this.platform,
+          shell: this.shell,
+          home: validateWindowsPath("HOME", payload),
+        };
+      }
     }
-    return {
-      platform: this.platform,
-      shell: this.shell,
-      home: validateWindowsPath("HOME", payload),
-    };
+    throw new Error("Could not determine remote Windows user profile directory");
   }
 
   async stat(remotePath: string, signal?: AbortSignal): Promise<RemoteStatResult> {
-    const res = await this.runScript(`
+    return this.runFramedScript(
+      `stat ${remotePath}`,
+      `
 $p = ${utf8BytesExpression(remotePath)}
 if ([IO.File]::Exists($p)) {
   $fi = [IO.FileInfo]::new($p)
@@ -317,23 +389,34 @@ if ([IO.File]::Exists($p)) {
 } else {
   [Console]::Out.WriteLine("missing\`t0\`t")
 }
-`, { signal, timeoutSeconds: 15 });
-
-    const [kind, sizeStr, mtimeStr] = res.stdout.toString("utf8").trim().split("\t");
-    if (!kind || kind === "missing") {
-      return { exists: false, type: "missing", size: 0 };
-    }
-    const mtimeMs = mtimeStr ? Number(mtimeStr) : NaN;
-    return {
-      exists: true,
-      type: kind === "file" ? "file" : kind === "directory" ? "directory" : "other",
-      size: Number(sizeStr) || 0,
-      mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : undefined,
-    };
+`,
+      { signal, timeoutSeconds: 15 },
+      (payload) => {
+        const [kind, sizeStr, mtimeStr] = payload.toString("utf8").trim().split("\t");
+        if (!kind) {
+          throw new TruncatedControlOutputError("empty stat output");
+        }
+        if (kind === "missing") {
+          return { exists: false, type: "missing", size: 0 };
+        }
+        if (kind !== "file" && kind !== "directory" && kind !== "other") {
+          throw new TruncatedControlOutputError(`unexpected stat kind: ${kind}`);
+        }
+        const mtimeMs = mtimeStr ? Number(mtimeStr) : NaN;
+        return {
+          exists: true,
+          type: kind,
+          size: Number(sizeStr) || 0,
+          mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : undefined,
+        };
+      },
+    );
   }
 
   async sha256(remotePath: string, signal?: AbortSignal): Promise<string> {
-    const res = await this.runScript(`
+    return this.runFramedScript(
+      `sha256 ${remotePath}`,
+      `
 $p = ${utf8BytesExpression(remotePath)}
 if (-not [IO.File]::Exists($p)) { throw "File not found: $p" }
 $sha = [Security.Cryptography.SHA256]::Create()
@@ -346,16 +429,22 @@ try {
   $fs.Dispose()
   $sha.Dispose()
 }
-`, { signal, timeoutSeconds: 180 });
-    const hex = res.stdout.toString("utf8").trim().toLowerCase();
-    if (!/^[a-f0-9]{64}$/.test(hex)) {
-      throw new Error(`Invalid SHA-256 output from remote Windows host: ${JSON.stringify(hex)}`);
-    }
-    return hex;
+`,
+      { signal, timeoutSeconds: 180 },
+      (payload) => {
+        const hex = payload.toString("utf8").trim().toLowerCase();
+        if (!/^[a-f0-9]{64}$/.test(hex)) {
+          throw new Error(`Invalid SHA-256 output from remote Windows host: ${JSON.stringify(hex)}`);
+        }
+        return hex;
+      },
+    );
   }
 
   async readFileRaw(remotePath: string, signal?: AbortSignal): Promise<Buffer> {
-    const res = await this.runScript(`
+    return this.runFramedScript(
+      `read ${remotePath}`,
+      `
 $p = ${utf8BytesExpression(remotePath)}
 if ([IO.Directory]::Exists($p)) { throw "Path is a directory: $p" }
 if (-not [IO.File]::Exists($p)) { throw "File not found: $p" }
@@ -366,11 +455,18 @@ try {
   while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
     $stdout.Write($buf, 0, $n)
   }
+  $stdout.Flush()
 } finally {
   $fs.Dispose()
 }
-`, { signal, timeoutSeconds: 120 });
-    return res.stdout;
+`,
+      { signal, timeoutSeconds: 120 },
+      (payload) => Buffer.from(payload),
+      (lastRawBytes) =>
+        new Error(
+          `Remote stdout stream was truncated before EOF while reading ${remotePath} (received ${lastRawBytes} bytes without completion frame)`,
+        ),
+    );
   }
 
   async readFileLines(
@@ -381,7 +477,9 @@ try {
   ): Promise<RemoteReadLinesResult> {
     const s = Math.max(1, Math.floor(startLine));
     const e = Math.max(s, Math.floor(endLine));
-    const res = await this.runScript(`
+    return this.runFramedScript(
+      `readFileLines ${remotePath}`,
+      `
 $p = ${utf8BytesExpression(remotePath)}
 if ([IO.Directory]::Exists($p)) { throw "Path is a directory: $p" }
 if (-not [IO.File]::Exists($p)) { throw "File not found: $p" }
@@ -392,26 +490,37 @@ foreach ($line in [IO.File]::ReadLines($p)) {
     [Console]::Out.WriteLine($line)
   }
 }
+[Console]::Out.Flush()
 $frame = ([char]30 + 'SSH_MCP_LINES' + [char]31 + $total + [char]30)
 $bytes = [Text.Encoding]::UTF8.GetBytes($frame)
 $stdout = [Console]::OpenStandardOutput()
 $stdout.Write($bytes, 0, $bytes.Length)
-`, { signal, timeoutSeconds: 60 });
-
-    const full = res.stdout.toString("utf8");
-    const marker = "\u001eSSH_MCP_LINES\u001f";
-    const idx = full.lastIndexOf(marker);
-    if (idx === -1) throw new Error("Could not parse line-range output from remote Windows host");
-    const totalLines = Number(parseFrame(full.slice(idx), "SSH_MCP_LINES"));
-    if (!Number.isInteger(totalLines) || totalLines < 0) {
-      throw new Error("Invalid total line count returned by remote Windows host");
-    }
-    return {
-      text: full.slice(0, idx),
-      totalLines,
-      startLine: totalLines === 0 ? 0 : Math.min(s, totalLines),
-      endLine: totalLines === 0 ? 0 : Math.min(e, totalLines),
-    };
+$stdout.Flush()
+`,
+      { signal, timeoutSeconds: 60 },
+      (payloadBuf) => {
+        const full = payloadBuf.toString("utf8");
+        const marker = "\u001eSSH_MCP_LINES\u001f";
+        const idx = full.lastIndexOf(marker);
+        if (idx === -1) {
+          throw new TruncatedControlOutputError("missing SSH_MCP_LINES frame");
+        }
+        const parsedCount = parseFrame(full.slice(idx), "SSH_MCP_LINES");
+        if (parsedCount === undefined) {
+          throw new TruncatedControlOutputError("incomplete SSH_MCP_LINES frame");
+        }
+        const totalLines = Number(parsedCount);
+        if (!Number.isInteger(totalLines) || totalLines < 0) {
+          throw new Error("Invalid total line count returned by remote Windows host");
+        }
+        return {
+          text: full.slice(0, idx),
+          totalLines,
+          startLine: totalLines === 0 ? 0 : Math.min(s, totalLines),
+          endLine: totalLines === 0 ? 0 : Math.min(e, totalLines),
+        };
+      },
+    );
   }
 
   async writeFileAtomic(
@@ -489,7 +598,9 @@ $p = ${utf8BytesExpression(remotePath)}
     const showHidden = options.showHidden !== false ? "$true" : "$false";
     const maxEntries = Math.max(1, Math.min(5_000, options.maxEntries ?? 500));
 
-    const res = await this.runScript(`
+    return this.runFramedScript(
+      `listDirectory ${remotePath}`,
+      `
 $p = ${utf8BytesExpression(remotePath)}
 if (-not [IO.Directory]::Exists($p)) {
   if ([IO.File]::Exists($p)) { throw "Not a directory: $p" }
@@ -512,32 +623,40 @@ foreach ($entry in $di.EnumerateFileSystemInfos()) {
   $count += 1
 }
 [Console]::Out.WriteLine("__TRUNC__\`t$truncated")
-`, { signal, timeoutSeconds: 30 });
-
-    const entries: RemoteDirEntry[] = [];
-    let truncated = false;
-    for (const line of res.stdout.toString("utf8").split(/\r?\n/)) {
-      if (!line) continue;
-      if (line.startsWith("__TRUNC__\t")) {
-        truncated = line.split("\t")[1] === "1";
-        break;
-      }
-      const [kind, encName, sizeStr, mtime] = line.split("\t");
-      if (!kind || !encName) continue;
-      entries.push({
-        name: decodeUtf8Base64(encName),
-        type:
-          kind === "file" || kind === "directory" || kind === "symlink" ? kind : "other",
-        size: Number(sizeStr) || 0,
-        mtime: mtime || undefined,
-      });
-    }
-    entries.sort((a, b) => {
-      if (a.type === "directory" && b.type !== "directory") return -1;
-      if (a.type !== "directory" && b.type === "directory") return 1;
-      return a.name.localeCompare(b.name);
-    });
-    return { entries, truncated };
+`,
+      { signal, timeoutSeconds: 30 },
+      (payload) => {
+        const entries: RemoteDirEntry[] = [];
+        let truncated = false;
+        let sawTruncMarker = false;
+        for (const line of payload.toString("utf8").split(/\r?\n/)) {
+          if (!line) continue;
+          if (line.startsWith("__TRUNC__\t")) {
+            sawTruncMarker = true;
+            truncated = line.split("\t")[1] === "1";
+            break;
+          }
+          const [kind, encName, sizeStr, mtime] = line.split("\t");
+          if (!kind || !encName) continue;
+          entries.push({
+            name: decodeUtf8Base64(encName),
+            type:
+              kind === "file" || kind === "directory" || kind === "symlink" ? kind : "other",
+            size: Number(sizeStr) || 0,
+            mtime: mtime || undefined,
+          });
+        }
+        if (!sawTruncMarker) {
+          throw new TruncatedControlOutputError("missing __TRUNC__ directory listing footer");
+        }
+        entries.sort((a, b) => {
+          if (a.type === "directory" && b.type !== "directory") return -1;
+          if (a.type !== "directory" && b.type === "directory") return 1;
+          return a.name.localeCompare(b.name);
+        });
+        return { entries, truncated };
+      },
+    );
   }
 
   async findEntries(
@@ -547,7 +666,9 @@ foreach ($entry in $di.EnumerateFileSystemInfos()) {
     signal?: AbortSignal,
   ): Promise<RemoteFindEntry[]> {
     const safeLimit = Math.max(1, Math.min(2_000, limit));
-    const res = await this.runScript(`
+    return this.runFramedScript(
+      `findEntries ${remotePath}`,
+      `
 $root = [IO.Path]::GetFullPath(${utf8BytesExpression(remotePath)})
 if (-not [IO.Directory]::Exists($root)) { throw "Directory not found: $root" }
 $pattern = ${utf8BytesExpression(pattern.replace(/\\/g, "/"))}
@@ -576,19 +697,22 @@ while ($stack.Count -gt 0 -and $count -lt ${safeLimit}) {
     }
   }
 }
-`, { signal, timeoutSeconds: 45 });
-
-    const entries: RemoteFindEntry[] = [];
-    for (const line of res.stdout.toString("utf8").split(/\r?\n/)) {
-      if (!line) continue;
-      const [kind, encoded] = line.split("\t", 2);
-      if (!encoded) continue;
-      entries.push({
-        path: decodeUtf8Base64(encoded).replace(/\\/g, "/"),
-        isDirectory: kind === "D",
-      });
-    }
-    return entries;
+`,
+      { signal, timeoutSeconds: 45 },
+      (payload) => {
+        const entries: RemoteFindEntry[] = [];
+        for (const line of payload.toString("utf8").split(/\r?\n/)) {
+          if (!line) continue;
+          const [kind, encoded] = line.split("\t", 2);
+          if (!encoded) continue;
+          entries.push({
+            path: decodeUtf8Base64(encoded).replace(/\\/g, "/"),
+            isDirectory: kind === "D",
+          });
+        }
+        return entries;
+      },
+    );
   }
 
   async grep(
@@ -599,7 +723,9 @@ while ($stack.Count -gt 0 -and $count -lt ${safeLimit}) {
   ): Promise<RemoteGrepMatch[]> {
     const safeLimit = Math.max(1, Math.min(2_000, options.limit));
     const glob = options.glob?.replace(/\\/g, "/") ?? "";
-    const res = await this.runScript(`
+    return this.runFramedScript(
+      `grep ${remotePath}`,
+      `
 $root = [IO.Path]::GetFullPath(${utf8BytesExpression(remotePath)})
 if (-not [IO.Directory]::Exists($root) -and -not [IO.File]::Exists($root)) { throw "Path not found: $root" }
 $pattern = ${utf8BytesExpression(pattern)}
@@ -654,23 +780,26 @@ while ($files.Count -gt 0 -and $count -lt ${safeLimit}) {
     }
   } catch { continue }
 }
-`, { signal, timeoutSeconds: 60 });
-
-    const matches: RemoteGrepMatch[] = [];
-    for (const line of res.stdout.toString("utf8").split(/\r?\n/)) {
-      if (!line) continue;
-      const [encodedPath, rawLineNumber, encodedText, encodedFullPath] = line.split("\t", 4);
-      if (!encodedPath || !encodedText || !encodedFullPath) continue;
-      const lineNumber = Number(rawLineNumber);
-      if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
-      matches.push({
-        path: decodeUtf8Base64(encodedPath).replace(/\\/g, "/"),
-        fullPath: decodeUtf8Base64(encodedFullPath),
-        lineNumber,
-        line: decodeUtf8Base64(encodedText),
-      });
-    }
-    return matches;
+`,
+      { signal, timeoutSeconds: 60 },
+      (payload) => {
+        const matches: RemoteGrepMatch[] = [];
+        for (const line of payload.toString("utf8").split(/\r?\n/)) {
+          if (!line) continue;
+          const [encodedPath, rawLineNumber, encodedText, encodedFullPath] = line.split("\t", 4);
+          if (!encodedPath || !encodedText || !encodedFullPath) continue;
+          const lineNumber = Number(rawLineNumber);
+          if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
+          matches.push({
+            path: decodeUtf8Base64(encodedPath).replace(/\\/g, "/"),
+            fullPath: decodeUtf8Base64(encodedFullPath),
+            lineNumber,
+            line: decodeUtf8Base64(encodedText),
+          });
+        }
+        return matches;
+      },
+    );
   }
 
   async exec(

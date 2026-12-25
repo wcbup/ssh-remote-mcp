@@ -55,6 +55,8 @@ export interface RemoteWriteOptions {
   createDirs?: boolean;
   mode?: number;
   overwrite?: boolean;
+  /** Resolve an existing symlink to its canonical target path so editing preserves the symlink. */
+  followSymlinks?: boolean;
 }
 
 export interface RemoteExecOptions {

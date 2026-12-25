@@ -36,6 +36,8 @@ export interface PooledConnection {
   readonly warnings: string[];
   /** Ensures initial connection warnings/fallback are recorded once in audit.jsonl, not repeated on every call. */
   auditInitialWarningsLogged?: boolean;
+  /** Cached when the remote host explicitly rejects starting the SFTP subsystem so file ops skip futile SFTP opens. */
+  sftpUnsupported?: boolean;
   readonly connectedAt: number;
   lastUsedAt: number;
   policyGeneration: number;

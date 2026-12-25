@@ -145,22 +145,22 @@ export function joinRemotePath(platform: "unix" | "windows", base: string, relPo
 }
 
 /** Convert a remote native path into SFTP path syntax (Windows OpenSSH SFTP accepts `/C:/...`). */
-function toSftpPath(platform: "unix" | "windows", nativePath: string): string {
+export function toSftpPath(platform: "unix" | "windows", nativePath: string): string {
   if (platform === "unix") return nativePath;
   const slash = nativePath.replace(/\\/g, "/");
   if (/^[A-Za-z]:\//.test(slash)) return `/${slash}`;
   return slash;
 }
 
-function sftpParentPath(platform: "unix" | "windows", nativePath: string): string {
+export function sftpParentPath(platform: "unix" | "windows", nativePath: string): string {
   return platform === "windows" ? win32.dirname(nativePath) : posix.dirname(nativePath);
 }
 
-function sftpBaseName(platform: "unix" | "windows", nativePath: string): string {
+export function sftpBaseName(platform: "unix" | "windows", nativePath: string): string {
   return platform === "windows" ? win32.basename(nativePath) : posix.basename(nativePath);
 }
 
-function sftpIsOpen(sftp: SFTPWrapper): boolean {
+export function sftpIsOpen(sftp: SFTPWrapper): boolean {
   const internal = sftp as SFTPWrapper & {
     outgoing?: { state?: string };
     incoming?: { state?: string };
@@ -178,7 +178,7 @@ function isNonFallbackRpcError(error: unknown): boolean {
   return /^aborted$|timed out|No response from server/i.test(msg);
 }
 
-function wrapSftpError(label: string, error: unknown): Error {
+export function wrapSftpError(label: string, error: unknown): Error {
   if (
     error instanceof InFlightTransportError
     || error instanceof SftpUnavailableError
@@ -197,7 +197,7 @@ function wrapSftpError(label: string, error: unknown): Error {
   return wrapped;
 }
 
-function runSftpRpc<T>(
+export function runSftpRpc<T>(
   sftp: SFTPWrapper,
   label: string,
   invoke: (cb: (err?: Error | null, value?: T) => void) => void,
@@ -283,11 +283,20 @@ function runSftpRpc<T>(
   });
 }
 
-async function sftpStat(
+export interface SftpBasicStat {
+  isDir: boolean;
+  isFile: boolean;
+  isSymbolicLink: boolean;
+  size: number;
+  mode: number;
+  mtime: number;
+}
+
+export async function sftpStat(
   sftp: SFTPWrapper,
   path: string,
   signal?: AbortSignal,
-): Promise<{ isDir: boolean; isFile: boolean; size: number; mode: number } | null> {
+): Promise<SftpBasicStat | null> {
   try {
     const stats = await runSftpRpc<Stats>(
       sftp,
@@ -298,8 +307,10 @@ async function sftpStat(
     return {
       isDir: stats.isDirectory(),
       isFile: stats.isFile(),
+      isSymbolicLink: stats.isSymbolicLink(),
       size: stats.size,
       mode: stats.mode,
+      mtime: stats.mtime,
     };
   } catch (err) {
     const code = (err as Error & { code?: number }).code;
@@ -311,7 +322,62 @@ async function sftpStat(
   }
 }
 
-async function sftpMkdirRecursive(
+export async function sftpLstat(
+  sftp: SFTPWrapper,
+  path: string,
+  signal?: AbortSignal,
+): Promise<SftpBasicStat | null> {
+  try {
+    const stats = await runSftpRpc<Stats>(
+      sftp,
+      "lstat",
+      (cb) => sftp.lstat(path, cb),
+      { signal },
+    );
+    return {
+      isDir: stats.isDirectory(),
+      isFile: stats.isFile(),
+      isSymbolicLink: stats.isSymbolicLink(),
+      size: stats.size,
+      mode: stats.mode,
+      mtime: stats.mtime,
+    };
+  } catch (err) {
+    const code = (err as Error & { code?: number }).code;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (code === 2 || /no such file/i.test(msg)) {
+      return null;
+    }
+    throw wrapSftpError("lstat", err);
+  }
+}
+
+export async function sftpFstat(
+  sftp: SFTPWrapper,
+  handle: Buffer,
+  signal?: AbortSignal,
+): Promise<SftpBasicStat | null> {
+  try {
+    const stats = await runSftpRpc<Stats>(
+      sftp,
+      "fstat",
+      (cb) => sftp.fstat(handle, cb),
+      { signal },
+    );
+    return {
+      isDir: stats.isDirectory(),
+      isFile: stats.isFile(),
+      isSymbolicLink: stats.isSymbolicLink(),
+      size: stats.size,
+      mode: stats.mode,
+      mtime: stats.mtime,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function sftpMkdirRecursive(
   sftp: SFTPWrapper,
   platform: "unix" | "windows",
   nativeDir: string,
@@ -340,7 +406,7 @@ async function sftpMkdirRecursive(
   }
 }
 
-async function sftpAtomicRename(
+export async function sftpAtomicRename(
   sftp: SFTPWrapper,
   tmpSftp: string,
   dstSftp: string,
@@ -375,17 +441,36 @@ async function sftpAtomicRename(
       );
       return;
     } catch (err) {
-      if (isNonFallbackRpcError(err) || !sftpIsOpen(sftp) || signal?.aborted) {
+      const code = (err as Error & { code?: number }).code;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isExtUnsupported =
+        code === 8 || /does not support this extended request|op_unsupported|unsupported/i.test(msg);
+      if (!isExtUnsupported || isNonFallbackRpcError(err) || !sftpIsOpen(sftp) || signal?.aborted) {
         throw wrapSftpError("posix-rename", err);
       }
-      // Extension unsupported or rejected; fall through to standard SFTP rename.
+      // Extension unsupported by server; fall through to standard SFTP rename.
     }
   }
 
   try {
     await runSftpRpc<void>(sftp, "rename", (cb) => sftp.rename(tmpSftp, dstSftp, cb), { signal });
   } catch (err) {
-    if (isNonFallbackRpcError(err) || !sftpIsOpen(sftp) || signal?.aborted) {
+    const code = (err as Error & { code?: number }).code;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      isNonFallbackRpcError(err)
+      || !sftpIsOpen(sftp)
+      || signal?.aborted
+      || code === 2
+      || code === 3
+      || code === 8
+      || /no such file|permission denied|unsupported/i.test(msg)
+    ) {
+      throw wrapSftpError("rename", err);
+    }
+    // Verify tmpSftp still exists before unlinking dstSftp on non-OpenSSH SFTPv3 servers.
+    const tmpStillPresent = await sftpLstat(sftp, tmpSftp, signal).catch(() => null);
+    if (!tmpStillPresent) {
       throw wrapSftpError("rename", err);
     }
     try {
@@ -406,7 +491,7 @@ async function sftpAtomicRename(
   }
 }
 
-async function sftpUnlinkAttempt(
+export async function sftpUnlinkAttempt(
   sftp: SFTPWrapper,
   path: string,
   timeoutMs = 2_000,
@@ -435,11 +520,11 @@ async function sftpUnlinkAttempt(
   });
 }
 
-async function sftpUnlinkQuiet(sftp: SFTPWrapper, path: string): Promise<void> {
+export async function sftpUnlinkQuiet(sftp: SFTPWrapper, path: string): Promise<void> {
   await sftpUnlinkAttempt(sftp, path, 2_000);
 }
 
-async function sftpChmodQuiet(sftp: SFTPWrapper, path: string, mode: number): Promise<void> {
+export async function sftpChmodQuiet(sftp: SFTPWrapper, path: string, mode: number): Promise<void> {
   if (!sftpIsOpen(sftp)) return;
   await new Promise<void>((resolvePromise) => {
     let done = false;
@@ -463,7 +548,7 @@ async function sftpChmodQuiet(sftp: SFTPWrapper, path: string, mode: number): Pr
   });
 }
 
-async function cleanupRemoteTempFallback(
+export async function cleanupRemoteTempFallback(
   conn: PooledConnection,
   tmpSftp: string,
 ): Promise<void> {
@@ -999,10 +1084,25 @@ async function collectRemoteFilesSftp(
   return files;
 }
 
-function shouldFallbackFromSftp(error: unknown): boolean {
+export function markSftpUnsupportedIfPermanent(conn: PooledConnection, error: unknown): void {
+  const msg = error instanceof Error ? error.message : String(error);
+  if (
+    (error instanceof SftpUnavailableError
+      && /unable to start subsystem|received exit code|received signal .* while establishing sftp|unexpected sftp session termination|does not support native sftp|expected version packet|packet length .* exceeds max length/i.test(
+        msg,
+      ))
+    || /active transport does not support native sftp/i.test(msg)
+  ) {
+    conn.sftpUnsupported = true;
+  }
+}
+
+export function shouldFallbackFromSftp(error: unknown): boolean {
   if (error instanceof SftpUnavailableError) return true;
   const msg = error instanceof Error ? error.message : String(error);
-  return /sftp subsystem|does not support native sftp|channel open failure/i.test(msg);
+  return /sftp subsystem|does not support native sftp|channel open failure|unexpected sftp session termination|expected version packet/i.test(
+    msg,
+  );
 }
 
 export async function uploadToRemote(
@@ -1045,7 +1145,7 @@ export async function uploadToRemote(
     );
   }
 
-  if (conn.client.withSftp) {
+  if (conn.client.withSftp && !conn.sftpUnsupported) {
     let orphanedRemoteTmpSftp: string | undefined;
     try {
       const sftpResult = await conn.client.withSftp(async (sftp) => {
@@ -1156,11 +1256,14 @@ export async function uploadToRemote(
         await cleanupRemoteTempFallback(conn, orphanedRemoteTmpSftp);
         orphanedRemoteTmpSftp = undefined;
       }
+      markSftpUnsupportedIfPermanent(conn, error);
       if (signal?.aborted || !shouldFallbackFromSftp(error)) throw error;
       warnings.push(
         `SFTP unavailable (${error instanceof Error ? error.message : String(error)}); fell back to SSH pipe transfer.`,
       );
     }
+  } else if (conn.sftpUnsupported) {
+    warnings.push("SFTP unavailable on target; fell back to SSH pipe transfer.");
   }
 
   // Pipe fallback (handles BusyBox/OpenWrt without sftp-server and OpenSSH CLI transport)
@@ -1259,7 +1362,7 @@ export async function downloadFromRemote(
     );
   }
 
-  if (conn.client.withSftp) {
+  if (conn.client.withSftp && !conn.sftpUnsupported) {
     try {
       const sftpResult = await conn.client.withSftp(async (sftp) => {
         if (!isDir) {
@@ -1361,11 +1464,14 @@ export async function downloadFromRemote(
         warnings,
       };
     } catch (error) {
+      markSftpUnsupportedIfPermanent(conn, error);
       if (signal?.aborted || !shouldFallbackFromSftp(error)) throw error;
       warnings.push(
         `SFTP unavailable (${error instanceof Error ? error.message : String(error)}); fell back to SSH pipe transfer.`,
       );
     }
+  } else if (conn.sftpUnsupported) {
+    warnings.push("SFTP unavailable on target; fell back to SSH pipe transfer.");
   }
 
   // Pipe fallback

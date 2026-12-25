@@ -48,9 +48,10 @@ export function classifyError(error: unknown): ErrorCategory {
 
   // Explicit internal bug / protocol-frame / checksum / wrapper-script failures first
   if (
-    /CHECKSUM_MISMATCH/i.test(msg)
-    || /Could not parse|Could not determine|Invalid SHA-256 output|Invalid total line count|Unexpected (?:Unix|Windows) background|SSH command ended without a result|PowerShell control script exceeds/i.test(msg)
-    || /Exception calling ".*" with ".*" argument|调用“.*”并传入“.*”个参数时发生异常|Cannot find an overload for/i.test(msg)
+    !/^Could not detect a supported remote shell/i.test(msg)
+    && (/CHECKSUM_MISMATCH/i.test(msg)
+      || /Could not parse|Could not determine|Invalid SHA-256 output|Invalid total line count|Unexpected (?:Unix|Windows) background|SSH command ended without a result|PowerShell control script exceeds/i.test(msg)
+      || /Exception calling ".*" with ".*" argument|调用“.*”并传入“.*”个参数时发生异常|Cannot find an overload for/i.test(msg))
   ) {
     return "MCP_INTERNAL_ERROR";
   }
@@ -100,7 +101,7 @@ export function classifyError(error: unknown): ErrorCategory {
     error instanceof Ssh2ConnectionError
     || error instanceof Ssh2CompatibilityError
     || error instanceof SftpUnavailableError
-    || /(?:Remote |Local )?(?:file|path|directory) not found|File not found|Path not found|Directory not found|Parent directory does not exist|is a directory|Not a directory|appears to be binary|Refusing to text-edit binary|Remote cwd does not exist|timed out|timeout:\d|Transfer stalled|Transfer aborted:|SFTP (?:operation|transfer) .* failed|SFTP session startup timed out|SOCKS5 (?:proxy|connection)|ProxyJump cycle detected|No such file|No response from server|Connection lost|Unknown background job_id|Permission denied|Access to the path .* is denied|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ENOSPC|EACCES|EPERM|EBUSY|ENOENT|EISDIR|EROFS|Could not detect a supported remote shell|SSH connection failed|SSH transport failed|SSH client is closed|SSH command failed/i.test(
+    || /(?:Remote |Local )?(?:file|path|directory) not found|File not found|Path not found|Directory not found|Parent directory does not exist|is a directory|Not a directory|is not a regular file|appears to be binary|Refusing to text-edit binary|Remote file (?:is too large|grew beyond)|Remote (?:stdout stream|control output) was truncated|Incomplete stdin payload|Atomic write failed|No space left on device|Disk quota exceeded|Read-only file system|Operation not permitted|Device or resource busy|Remote cwd does not exist|timed out|timeout:\d|Transfer stalled|Transfer aborted:|SFTP (?:operation|transfer) .* failed|SFTP session startup timed out|SOCKS5 (?:proxy|connection)|ProxyJump cycle detected|No such file|No response from server|Connection lost|Unknown background job_id|Permission denied|Access to the path .* is denied|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ENOSPC|EACCES|EPERM|EBUSY|ENOENT|EISDIR|EROFS|Could not detect a supported remote shell|SSH connection failed|SSH transport failed|SSH client is closed|SSH command failed/i.test(
       msg,
     )
   ) {

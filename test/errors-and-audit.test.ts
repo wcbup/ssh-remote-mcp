@@ -39,6 +39,44 @@ describe("error classification and formatting", () => {
     expect(classifyError(new Error("Transfer stalled with no progress for 60s (aborted cleanly)"))).toBe("REMOTE_ERROR");
     expect(classifyError(new Error("Transfer aborted: source file shrank or reached unexpected EOF during transfer"))).toBe("REMOTE_ERROR");
     expect(classifyError(new Error("SFTP operation 'rename' failed: Failure"))).toBe("REMOTE_ERROR");
+    expect(
+      classifyError(
+        new Error(
+          "Remote stdout stream was truncated before EOF while reading /app/README.md (received 1024 bytes without completion frame)",
+        ),
+      ),
+    ).toBe("REMOTE_ERROR");
+    expect(
+      classifyError(
+        new Error(
+          "Remote control output was truncated before completion (listDirectory /app, received 512 bytes without EOF frame)",
+        ),
+      ),
+    ).toBe("REMOTE_ERROR");
+    expect(
+      classifyError(
+        new Error("Incomplete stdin payload for /app/cfg: expected 4096 bytes, received 1024"),
+      ),
+    ).toBe("REMOTE_ERROR");
+    expect(
+      classifyError(
+        new Error("Remote file is too large for in-memory text editing (40000000 bytes > 33554432 bytes): /app/big.log"),
+      ),
+    ).toBe("REMOTE_ERROR");
+    expect(classifyError(new Error("Remote path is not a regular file: /dev/zero"))).toBe(
+      "REMOTE_ERROR",
+    );
+    expect(classifyError(new Error("cat: write error: No space left on device"))).toBe(
+      "REMOTE_ERROR",
+    );
+    expect(classifyError(new Error("Atomic write failed with exit code 1"))).toBe("REMOTE_ERROR");
+    expect(
+      classifyError(
+        new Error(
+          "Could not detect a supported remote shell (Unix bash/zsh/sh or Windows pwsh/powershell). Probe details: bash: Could not determine remote Unix HOME directory",
+        ),
+      ),
+    ).toBe("REMOTE_ERROR");
     expect(classifyError(new Error("aborted"))).toBe("CANCELLED");
     expect(classifyError(new Error("cancelled"))).toBe("CANCELLED");
     expect(

@@ -737,8 +737,10 @@ export class Ssh2Client implements SshRemoteClient {
               const isPreFlightStaleErr =
                 allowStaleRetry
                 && hadExistingConnection
-                && !/unable to start subsystem|received exit code/i.test(errMsg)
-                && /not connected|closed|socket|channel open failure|channel is not open|unexpected sftp session termination|no response from server/i.test(
+                && !/unable to start subsystem|received exit code|unexpected sftp session termination|received signal/i.test(
+                  errMsg,
+                )
+                && /not connected|closed|socket|channel open failure|channel is not open|no response from server/i.test(
                   errMsg,
                 );
               if (isPreFlightStaleErr) {

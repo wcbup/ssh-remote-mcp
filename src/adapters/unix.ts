@@ -19,8 +19,27 @@ import type {
 const ENV_START = "\u001eSSH_MCP_UNIX_ENV\u001f";
 const LINES_START = "\u001eSSH_MCP_LINES\u001f";
 const FRAME_END = "\u001e";
+const MAX_TRUNCATION_RETRY_ATTEMPTS = 3;
 
 export type UnixUserShell = "bash" | "zsh" | "sh";
+
+class TruncatedControlOutputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TruncatedControlOutputError";
+  }
+}
+
+function buildEofSentinel(token: string): Buffer {
+  return Buffer.from(`\u001eSSH_MCP_EOF\u001f${token}\u001e`, "utf8");
+}
+
+function stripTrailingEofSentinel(stdout: Buffer, sentinel: Buffer): Buffer | undefined {
+  if (stdout.length < sentinel.length) return undefined;
+  const payloadEnd = stdout.length - sentinel.length;
+  if (!stdout.subarray(payloadEnd).equals(sentinel)) return undefined;
+  return stdout.subarray(0, payloadEnd);
+}
 
 function validateUnixPath(label: string, value: string): string {
   if (!value || !value.startsWith("/") || /[\0\r\n\u001e\u001f]/.test(value)) {
@@ -111,27 +130,83 @@ export class UnixAdapter implements RemoteAdapter {
     return this.executor.runChecked(`exec sh -c ${shellQuote(script)}`, options);
   }
 
+  /**
+   * Execute an idempotent, read-only control script with an explicit trailing random EOF frame.
+   * Detects premature stdout channel teardown on Go/K8s SSH bastion proxies (`exit-status: 0` +
+   * `CHANNEL_CLOSE` sent before stdout pipe finishes draining) and retries up to 2 times with a
+   * brief post-flush drain hold before failing closed.
+   */
+  private async runFramedControl<T>(
+    label: string,
+    script: string,
+    options: SshRunOptions,
+    parse: (payload: Buffer) => T,
+    onFinalTruncationError?: (lastRawBytes: number) => Error,
+  ): Promise<T> {
+    let lastRawBytes = 0;
+    for (let attempt = 1; attempt <= MAX_TRUNCATION_RETRY_ATTEMPTS; attempt++) {
+      if (options.signal?.aborted) throw new Error("aborted");
+      const token = randomBytes(12).toString("hex");
+      const sentinel = buildEofSentinel(token);
+      const drainHold = attempt > 1 ? "\nsleep 0.05 2>/dev/null || sleep 1" : "";
+      const framedScript =
+        `(\n${script}\n)\n`
+        + `__mcp_rc=$?\n`
+        + `[ "$__mcp_rc" -eq 0 ] || exit "$__mcp_rc"\n`
+        + `printf '\\036SSH_MCP_EOF\\037%s\\036' '${token}'`
+        + drainHold;
+
+      const res = await this.runControl(framedScript, options);
+      const stripped = stripTrailingEofSentinel(res.stdout, sentinel);
+      if (stripped === undefined) {
+        lastRawBytes = res.stdout.length;
+        continue;
+      }
+      try {
+        return parse(stripped);
+      } catch (err) {
+        if (err instanceof TruncatedControlOutputError) {
+          lastRawBytes = stripped.length;
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (onFinalTruncationError) {
+      throw onFinalTruncationError(lastRawBytes);
+    }
+    throw new Error(
+      `Remote control output was truncated before completion (${label}, received ${lastRawBytes} bytes without EOF frame)`,
+    );
+  }
+
   async inspectEnvironment(): Promise<RemoteEnvironment> {
     const required = this.shell;
-    const result = await this.executor.runChecked(
-      `command -v ${required} >/dev/null 2>&1 || { printf 'Remote ${required} is required\\n' >&2; exit 127; }; `
-        + `printf '\\036SSH_MCP_UNIX_ENV\\037%s\\036' "\${HOME:-$(pwd -P)}"`,
-      { timeoutSeconds: 15 },
-    );
-    const payload = parseFrame(result.stdout.toString("utf8"), ENV_START);
-    if (!payload) {
-      throw new Error("Could not determine remote Unix HOME directory");
+    for (let attempt = 1; attempt <= MAX_TRUNCATION_RETRY_ATTEMPTS; attempt++) {
+      const drainHold = attempt > 1 ? "; sleep 0.05 2>/dev/null || sleep 1" : "";
+      const result = await this.executor.runChecked(
+        `command -v ${required} >/dev/null 2>&1 || { printf 'Remote ${required} is required\\n' >&2; exit 127; }; `
+          + `printf '\\036SSH_MCP_UNIX_ENV\\037%s\\036' "\${HOME:-$(pwd -P)}"`
+          + drainHold,
+        { timeoutSeconds: 15 },
+      );
+      const payload = parseFrame(result.stdout.toString("utf8"), ENV_START);
+      if (payload) {
+        return {
+          platform: this.platform,
+          shell: this.shell,
+          home: validateUnixPath("HOME", payload),
+        };
+      }
     }
-    return {
-      platform: this.platform,
-      shell: this.shell,
-      home: validateUnixPath("HOME", payload),
-    };
+    throw new Error("Could not determine remote Unix HOME directory");
   }
 
   async stat(remotePath: string, signal?: AbortSignal): Promise<RemoteStatResult> {
     const p = shellQuote(remotePath);
-    const result = await this.runControl(`
+    return this.runFramedControl(
+      `stat ${remotePath}`,
+      `
 p=${p}
 if [ ! -e "$p" ] && [ ! -L "$p" ]; then
   printf 'missing\\t0\\t\\t\\n'
@@ -155,38 +230,53 @@ elif [ "$kind" = file ]; then
   size=$(wc -c < "$p" 2>/dev/null | tr -d '[:space:]')
 fi
 printf '%s\\t%s\\t%s\\t%s\\n' "$kind" "\${size:-0}" "$mode" "$mtime"
-`, { signal, timeoutSeconds: 15 });
-
-    const line = result.stdout.toString("utf8").trim();
-    const [kind, sizeStr, modeStr, mtimeStr] = line.split("\t");
-    if (!kind || kind === "missing") {
-      return { exists: false, type: "missing", size: 0 };
-    }
-    const type =
-      kind === "file" || kind === "directory" || kind === "symlink" ? kind : "other";
-    const size = Number(sizeStr) || 0;
-    const mode = modeStr && /^[0-7]{3,4}$/.test(modeStr) ? parseInt(modeStr, 8) : undefined;
-    const mtimeSec = mtimeStr ? Number(mtimeStr) : NaN;
-    return {
-      exists: true,
-      type,
-      size,
-      mode,
-      mtimeMs: Number.isFinite(mtimeSec) ? mtimeSec * 1_000 : undefined,
-    };
+`,
+      { signal, timeoutSeconds: 15 },
+      (payload) => {
+        const line = payload.toString("utf8").trim();
+        const [kind, sizeStr, modeStr, mtimeStr] = line.split("\t");
+        if (!kind) {
+          throw new TruncatedControlOutputError("empty stat output");
+        }
+        if (kind === "missing") {
+          return { exists: false, type: "missing", size: 0 };
+        }
+        if (kind !== "file" && kind !== "directory" && kind !== "symlink" && kind !== "other") {
+          throw new TruncatedControlOutputError(`unexpected stat kind: ${kind}`);
+        }
+        const size = Number(sizeStr) || 0;
+        const mode = modeStr && /^[0-7]{3,4}$/.test(modeStr) ? parseInt(modeStr, 8) : undefined;
+        const mtimeSec = mtimeStr ? Number(mtimeStr) : NaN;
+        return {
+          exists: true,
+          type: kind,
+          size,
+          mode,
+          mtimeMs: Number.isFinite(mtimeSec) ? mtimeSec * 1_000 : undefined,
+        };
+      },
+    );
   }
 
   async sha256(remotePath: string, signal?: AbortSignal): Promise<string> {
     const p = shellQuote(remotePath);
-    const result = await this.runControl(`
+    return this.runFramedControl(
+      `sha256 ${remotePath}`,
+      `
 p=${p}
 [ -f "$p" ] || { printf 'File not found: %s\\n' "$p" >&2; exit 1; }
+[ -r "$p" ] || { printf 'Permission denied: %s\\n' "$p" >&2; exit 1; }
 if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum -- "$p" | awk '{print $1}'
+  out=$(sha256sum -- "$p") || exit $?
+  set -- $out
+  printf '%s\\n' "$1"
 elif command -v shasum >/dev/null 2>&1; then
-  shasum -a 256 -- "$p" | awk '{print $1}'
+  out=$(shasum -a 256 -- "$p") || exit $?
+  set -- $out
+  printf '%s\\n' "$1"
 elif command -v openssl >/dev/null 2>&1; then
-  openssl dgst -sha256 "$p" | awk '{print $NF}'
+  out=$(openssl dgst -sha256 "$p") || exit $?
+  printf '%s\\n' "\${out##* }"
 elif command -v python3 >/dev/null 2>&1; then
   python3 -c 'import hashlib,sys; h=hashlib.sha256(); f=open(sys.argv[1],"rb");
 for c in iter(lambda: f.read(65536), b""): h.update(c)
@@ -195,23 +285,35 @@ else
   printf 'No SHA-256 tool available on remote host\\n' >&2
   exit 127
 fi
-`, { signal, timeoutSeconds: 180 });
-    const hex = result.stdout.toString("utf8").trim().toLowerCase();
-    if (!/^[a-f0-9]{64}$/.test(hex)) {
-      throw new Error(`Invalid SHA-256 output from remote host: ${JSON.stringify(hex)}`);
-    }
-    return hex;
+`,
+      { signal, timeoutSeconds: 180 },
+      (payload) => {
+        const hex = payload.toString("utf8").trim().toLowerCase();
+        if (!/^[a-f0-9]{64}$/.test(hex)) {
+          throw new Error(`Invalid SHA-256 output from remote host: ${JSON.stringify(hex)}`);
+        }
+        return hex;
+      },
+    );
   }
 
   async readFileRaw(remotePath: string, signal?: AbortSignal): Promise<Buffer> {
     const p = shellQuote(remotePath);
-    const res = await this.runControl(`
+    return this.runFramedControl(
+      `read ${remotePath}`,
+      `
 p=${p}
 [ -e "$p" ] || { printf 'File not found: %s\\n' "$p" >&2; exit 1; }
 [ ! -d "$p" ] || { printf 'Path is a directory: %s\\n' "$p" >&2; exit 1; }
 cat -- "$p"
-`, { signal, timeoutSeconds: 120 });
-    return res.stdout;
+`,
+      { signal, timeoutSeconds: 120 },
+      (payload) => Buffer.from(payload),
+      (lastRawBytes) =>
+        new Error(
+          `Remote stdout stream was truncated before EOF while reading ${remotePath} (received ${lastRawBytes} bytes without completion frame)`,
+        ),
+    );
   }
 
   async readFileLines(
@@ -223,7 +325,9 @@ cat -- "$p"
     const p = shellQuote(remotePath);
     const s = Math.max(1, Math.floor(startLine));
     const e = Math.max(s, Math.floor(endLine));
-    const res = await this.runControl(`
+    return this.runFramedControl(
+      `readFileLines ${remotePath}`,
+      `
 p=${p}
 [ -e "$p" ] || { printf 'File not found: %s\\n' "$p" >&2; exit 1; }
 [ ! -d "$p" ] || { printf 'Path is a directory: %s\\n' "$p" >&2; exit 1; }
@@ -231,27 +335,33 @@ awk -v s=${s} -v e=${e} '
   NR >= s && NR <= e { print }
   END { printf "\\036SSH_MCP_LINES\\037%d\\036", NR }
 ' "$p"
-`, { signal, timeoutSeconds: 60 });
-
-    const full = res.stdout.toString("utf8");
-    const markerIdx = full.lastIndexOf(LINES_START);
-    if (markerIdx === -1) {
-      throw new Error("Could not parse line-range output from remote Unix host");
-    }
-    const payload = parseFrame(full.slice(markerIdx), LINES_START);
-    const totalLines = Number(payload);
-    if (!Number.isInteger(totalLines) || totalLines < 0) {
-      throw new Error("Invalid total line count returned by remote Unix host");
-    }
-    const text = full.slice(0, markerIdx);
-    const effectiveEnd = totalLines === 0 ? 0 : Math.min(e, totalLines);
-    const effectiveStart = totalLines === 0 ? 0 : Math.min(s, totalLines);
-    return {
-      text,
-      totalLines,
-      startLine: effectiveStart,
-      endLine: effectiveEnd,
-    };
+`,
+      { signal, timeoutSeconds: 60 },
+      (payloadBuf) => {
+        const full = payloadBuf.toString("utf8");
+        const markerIdx = full.lastIndexOf(LINES_START);
+        if (markerIdx === -1) {
+          throw new TruncatedControlOutputError("missing SSH_MCP_LINES frame");
+        }
+        const payload = parseFrame(full.slice(markerIdx), LINES_START);
+        if (payload === undefined) {
+          throw new TruncatedControlOutputError("incomplete SSH_MCP_LINES frame");
+        }
+        const totalLines = Number(payload);
+        if (!Number.isInteger(totalLines) || totalLines < 0) {
+          throw new Error("Invalid total line count returned by remote Unix host");
+        }
+        const text = full.slice(0, markerIdx);
+        const effectiveEnd = totalLines === 0 ? 0 : Math.min(e, totalLines);
+        const effectiveStart = totalLines === 0 ? 0 : Math.min(s, totalLines);
+        return {
+          text,
+          totalLines,
+          startLine: effectiveStart,
+          endLine: effectiveEnd,
+        };
+      },
+    );
   }
 
   async writeFileAtomic(
@@ -264,6 +374,7 @@ awk -v s=${s} -v e=${e} '
     const token = randomBytes(8).toString("hex");
     const overwrite = options.overwrite === true ? "1" : "0";
     const createDirs = options.createDirs !== false ? "1" : "0";
+    const followSymlinks = options.followSymlinks === true ? "1" : "0";
     const explicitMode = options.mode !== undefined
       ? (options.mode & 0o7777).toString(8)
       : "";
@@ -272,7 +383,13 @@ awk -v s=${s} -v e=${e} '
 dst=${p}
 overwrite=${overwrite}
 create_dirs=${createDirs}
+follow_symlinks=${followSymlinks}
 explicit_mode=${shellQuote(explicitMode)}
+if [ "$follow_symlinks" = "1" ] && [ -L "$dst" ]; then
+  if resolved=$(readlink -f -- "$dst" 2>/dev/null) && [ -n "$resolved" ]; then
+    dst="$resolved"
+  fi
+fi
 if [ -d "$dst" ]; then
   printf 'Target path is a directory: %s\\n' "$dst" >&2
   exit 72
@@ -303,6 +420,12 @@ tmp="$parent/.$base.ssh-mcp-tmp.${token}"
 cleanup() { rm -f -- "$tmp"; }
 trap 'cleanup' EXIT HUP INT TERM
 cat > "$tmp" || exit 1
+expected_bytes=${content.length}
+actual_bytes=$(wc -c < "$tmp" | tr -d '[:space:]')
+if [ "$actual_bytes" != "$expected_bytes" ]; then
+  printf 'Incomplete stdin payload for %s: expected %s bytes, received %s\\n' "$dst" "$expected_bytes" "$actual_bytes" >&2
+  exit 74
+fi
 if [ -n "$explicit_mode" ]; then
   chmod "$explicit_mode" "$tmp" || exit 1
 elif [ -n "$orig_mode" ]; then
@@ -334,7 +457,9 @@ if [ "$existed" = "1" ]; then printf 'REPLACED'; else printf 'CREATED'; fi
   ): Promise<{ entries: RemoteDirEntry[]; truncated: boolean }> {
     const showHidden = options.showHidden !== false ? "1" : "0";
     const maxEntries = Math.max(1, Math.min(5_000, options.maxEntries ?? 500));
-    const res = await this.runControl(`
+    return this.runFramedControl(
+      `listDirectory ${remotePath}`,
+      `
 root=${shellQuote(remotePath)}
 show_hidden=${showHidden}
 limit=${maxEntries}
@@ -368,38 +493,46 @@ for entry in .* *; do
   count=$((count + 1))
 done
 printf '__TRUNC__\\0%s\\0' "$truncated"
-`, { signal, timeoutSeconds: 30 });
-
-    const fields = splitNul(res.stdout);
-    const entries: RemoteDirEntry[] = [];
-    let truncated = false;
-    for (let i = 0; i < fields.length; ) {
-      if (fields[i] === "__TRUNC__") {
-        truncated = fields[i + 1] === "1";
-        break;
-      }
-      if (i + 4 >= fields.length) break;
-      const kind = fields[i]!;
-      const name = fields[i + 1]!;
-      const size = Number(fields[i + 2]) || 0;
-      const mode = fields[i + 3] || undefined;
-      const mtimeSec = fields[i + 4] ? Number(fields[i + 4]) : NaN;
-      entries.push({
-        name,
-        type:
-          kind === "file" || kind === "directory" || kind === "symlink" ? kind : "other",
-        size,
-        mode,
-        mtime: Number.isFinite(mtimeSec) ? new Date(mtimeSec * 1_000).toISOString() : undefined,
-      });
-      i += 5;
-    }
-    entries.sort((a, b) => {
-      if (a.type === "directory" && b.type !== "directory") return -1;
-      if (a.type !== "directory" && b.type === "directory") return 1;
-      return a.name.localeCompare(b.name);
-    });
-    return { entries, truncated };
+`,
+      { signal, timeoutSeconds: 30 },
+      (payload) => {
+        const fields = splitNul(payload);
+        const entries: RemoteDirEntry[] = [];
+        let truncated = false;
+        let sawTruncMarker = false;
+        for (let i = 0; i < fields.length; ) {
+          if (fields[i] === "__TRUNC__") {
+            sawTruncMarker = i + 1 < fields.length;
+            truncated = fields[i + 1] === "1";
+            break;
+          }
+          if (i + 4 >= fields.length) break;
+          const kind = fields[i]!;
+          const name = fields[i + 1]!;
+          const size = Number(fields[i + 2]) || 0;
+          const mode = fields[i + 3] || undefined;
+          const mtimeSec = fields[i + 4] ? Number(fields[i + 4]) : NaN;
+          entries.push({
+            name,
+            type:
+              kind === "file" || kind === "directory" || kind === "symlink" ? kind : "other",
+            size,
+            mode,
+            mtime: Number.isFinite(mtimeSec) ? new Date(mtimeSec * 1_000).toISOString() : undefined,
+          });
+          i += 5;
+        }
+        if (!sawTruncMarker) {
+          throw new TruncatedControlOutputError("missing __TRUNC__ directory listing footer");
+        }
+        entries.sort((a, b) => {
+          if (a.type === "directory" && b.type !== "directory") return -1;
+          if (a.type !== "directory" && b.type === "directory") return 1;
+          return a.name.localeCompare(b.name);
+        });
+        return { entries, truncated };
+      },
+    );
   }
 
   async findEntries(
@@ -409,7 +542,9 @@ printf '__TRUNC__\\0%s\\0' "$truncated"
     signal?: AbortSignal,
   ): Promise<RemoteFindEntry[]> {
     const safeLimit = Math.max(1, Math.min(2_000, limit));
-    const res = await this.runControl(`
+    return this.runFramedControl(
+      `findEntries ${remotePath}`,
+      `
 root=${shellQuote(remotePath)}
 pattern=${shellQuote(pattern)}
 limit=${safeLimit}
@@ -446,17 +581,20 @@ else
   }
 fi
 exit 0
-`, { signal, timeoutSeconds: 45 });
-
-    const fields = splitNul(res.stdout);
-    const entries: RemoteFindEntry[] = [];
-    for (let i = 0; i + 1 < fields.length; i += 2) {
-      entries.push({
-        path: fields[i + 1]!.replace(/\\/g, "/").replace(/^\.\//, ""),
-        isDirectory: fields[i] === "D",
-      });
-    }
-    return entries;
+`,
+      { signal, timeoutSeconds: 45 },
+      (payload) => {
+        const fields = splitNul(payload);
+        const entries: RemoteFindEntry[] = [];
+        for (let i = 0; i + 1 < fields.length; i += 2) {
+          entries.push({
+            path: fields[i + 1]!.replace(/\\/g, "/").replace(/^\.\//, ""),
+            isDirectory: fields[i] === "D",
+          });
+        }
+        return entries;
+      },
+    );
   }
 
   async grep(
@@ -496,7 +634,9 @@ exit 0
     ].join(" ");
     const glob = options.glob ?? "";
 
-    const res = await this.runControl(`
+    return this.runFramedControl(
+      `grep ${remotePath}`,
+      `
 root=${shellQuote(remotePath)}
 if [ -d "$root" ]; then
   cd -- "$root" || exit 1
@@ -547,73 +687,76 @@ else
   done; exit 0; }
 fi
 exit 0
-`, { signal, timeoutSeconds: 60 });
-
-    const output = res.stdout;
-    const isFile = output.length > 0 && remotePath.endsWith("");
-    void isFile;
-    const resolveFull = (rel: string) => {
-      const cleanRel = rel.replace(/\\/g, "/").replace(/^\.\//, "");
-      if (posix.basename(remotePath) === cleanRel && !remotePath.endsWith("/")) {
-        return remotePath;
-      }
-      return posix.resolve(remotePath, cleanRel);
-    };
-
-    if (output.subarray(0, 2).equals(Buffer.from("R\0"))) {
-      const matches: RemoteGrepMatch[] = [];
-      for (const line of output.subarray(2).toString("utf8").split("\n")) {
-        if (!line.trim()) continue;
-        let event: {
-          type?: unknown;
-          data?: {
-            path?: { text?: unknown };
-            line_number?: unknown;
-            lines?: { text?: unknown };
-          };
+`,
+      { signal, timeoutSeconds: 60 },
+      (output) => {
+        if (output.length < 2) {
+          throw new TruncatedControlOutputError("missing grep engine header");
+        }
+        const resolveFull = (rel: string) => {
+          const cleanRel = rel.replace(/\\/g, "/").replace(/^\.\//, "");
+          if (posix.basename(remotePath) === cleanRel && !remotePath.endsWith("/")) {
+            return remotePath;
+          }
+          return posix.resolve(remotePath, cleanRel);
         };
-        try {
-          event = JSON.parse(line) as typeof event;
-        } catch {
-          continue;
-        }
-        if (event.type !== "match") continue;
-        const rawPath = event.data?.path?.text;
-        const lineNumber = event.data?.line_number;
-        const lineText = event.data?.lines?.text;
-        if (
-          typeof rawPath !== "string"
-          || typeof lineNumber !== "number"
-          || typeof lineText !== "string"
-        ) {
-          continue;
-        }
-        const rel = rawPath.replace(/\\/g, "/").replace(/^\.\//, "");
-        matches.push({
-          path: rel,
-          fullPath: resolveFull(rel),
-          lineNumber,
-          line: lineText.replace(/\r?\n$/, ""),
-        });
-        if (matches.length >= safeLimit) break;
-      }
-      return matches;
-    }
 
-    const fields = splitNul(output.subarray(2));
-    const matches: RemoteGrepMatch[] = [];
-    for (let i = 0; i + 2 < fields.length; i += 3) {
-      const rel = fields[i]!.replace(/\\/g, "/");
-      const lineNumber = Number(fields[i + 1]);
-      if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
-      matches.push({
-        path: rel,
-        fullPath: resolveFull(rel),
-        lineNumber,
-        line: fields[i + 2]!,
-      });
-    }
-    return matches;
+        if (output.subarray(0, 2).equals(Buffer.from("R\0"))) {
+          const matches: RemoteGrepMatch[] = [];
+          for (const line of output.subarray(2).toString("utf8").split("\n")) {
+            if (!line.trim()) continue;
+            let event: {
+              type?: unknown;
+              data?: {
+                path?: { text?: unknown };
+                line_number?: unknown;
+                lines?: { text?: unknown };
+              };
+            };
+            try {
+              event = JSON.parse(line) as typeof event;
+            } catch {
+              continue;
+            }
+            if (event.type !== "match") continue;
+            const rawPath = event.data?.path?.text;
+            const lineNumber = event.data?.line_number;
+            const lineText = event.data?.lines?.text;
+            if (
+              typeof rawPath !== "string"
+              || typeof lineNumber !== "number"
+              || typeof lineText !== "string"
+            ) {
+              continue;
+            }
+            const rel = rawPath.replace(/\\/g, "/").replace(/^\.\//, "");
+            matches.push({
+              path: rel,
+              fullPath: resolveFull(rel),
+              lineNumber,
+              line: lineText.replace(/\r?\n$/, ""),
+            });
+            if (matches.length >= safeLimit) break;
+          }
+          return matches;
+        }
+
+        const fields = splitNul(output.subarray(2));
+        const matches: RemoteGrepMatch[] = [];
+        for (let i = 0; i + 2 < fields.length; i += 3) {
+          const rel = fields[i]!.replace(/\\/g, "/");
+          const lineNumber = Number(fields[i + 1]);
+          if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
+          matches.push({
+            path: rel,
+            fullPath: resolveFull(rel),
+            lineNumber,
+            line: fields[i + 2]!,
+          });
+        }
+        return matches;
+      },
+    );
   }
 
   async exec(

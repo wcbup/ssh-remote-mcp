@@ -24,7 +24,7 @@ import {
 const pkgJson = createRequire(import.meta.url)("../package.json") as { version?: string };
 
 export const SERVER_NAME = "ssh-remote-mcp";
-export const SERVER_VERSION = pkgJson.version ?? "0.2.0";
+export const SERVER_VERSION = pkgJson.version ?? "0.2.1";
 
 export const MCP_INSTRUCTIONS = [
   "ssh-remote-mcp: Multi-host SSH MCP server for production Linux/Unix and Windows servers.",

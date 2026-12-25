@@ -4,6 +4,7 @@ import type { Ssh2ConfigResolverOptions } from "../config/ssh-config.js";
 import { OpenSshClient } from "./openssh-client.js";
 import { Ssh2Client, type Ssh2ClientDependencies } from "./ssh2-client.js";
 import {
+  SftpUnavailableError,
   Ssh2CompatibilityError,
   Ssh2ConnectionError,
   type SshClientOptions,
@@ -192,7 +193,7 @@ class AutoFallbackSshClient implements SshRemoteClient {
     signal?: AbortSignal,
   ): Promise<T> {
     if (!this.delegate.withSftp) {
-      throw new Error("Active transport does not support native SFTP");
+      throw new SftpUnavailableError("Active transport does not support native SFTP");
     }
     return this.delegate.withSftp(fn, signal);
   }
