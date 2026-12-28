@@ -1243,7 +1243,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
   });
 
   it("runs detached background jobs (including >4KB commands) that survive ssh_disconnect and can be tailed and killed", async () => {
-    const fillerStatements = Array.from({ length: 120 }, (_, i) =>
+    const fillerStatements = Array.from({ length: 160 }, (_, i) =>
       IS_WIN
         ? `$bg_var_${i} = 'bg_segment_${i}_${(i * 4099).toString(36)}'`
         : `bg_var_${i}='bg_segment_${i}_${(i * 4099).toString(36)}'`,
