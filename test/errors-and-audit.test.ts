@@ -79,6 +79,13 @@ describe("error classification and formatting", () => {
     ).toBe("REMOTE_ERROR");
     expect(
       classifyError(
+        new Error(
+          "Incomplete stdin payload for Unix control script [deadbeef01020304]: expected 22400 bytes, received 96",
+        ),
+      ),
+    ).toBe("REMOTE_ERROR");
+    expect(
+      classifyError(
         new Error("Remote file is too large for in-memory text editing (40000000 bytes > 33554432 bytes): /app/big.log"),
       ),
     ).toBe("REMOTE_ERROR");

@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { RemotePlatform, RemoteShell } from "../adapters/types.js";
+import { buildUnixShellExecution } from "../adapters/unix.js";
 import {
   buildPowerShellExecution,
   encodePowerShell,
@@ -121,10 +122,11 @@ exit "$rc"
 __SSH_MCP_BG_EOF__
 chmod 700 "$runner"
 : > "$log"
+bg_cmd=${shellQuote(input.command)}
 if command -v setsid >/dev/null 2>&1; then
-  setsid "$runner" "$dir" "$cwd" ${shellQuote(shell)} ${shellQuote(input.command)} </dev/null >/dev/null 2>&1 &
+  setsid "$runner" "$dir" "$cwd" ${shellQuote(shell)} "$bg_cmd" </dev/null >/dev/null 2>&1 &
 else
-  nohup "$runner" "$dir" "$cwd" ${shellQuote(shell)} ${shellQuote(input.command)} </dev/null >/dev/null 2>&1 &
+  nohup "$runner" "$dir" "$cwd" ${shellQuote(shell)} "$bg_cmd" </dev/null >/dev/null 2>&1 &
 fi
 bg_pid=$!
 attempt=0
@@ -134,7 +136,9 @@ while [ ! -r "$state" ] && [ ! -r "$exit_file" ] && [ "$attempt" -lt 40 ]; do
 done
 printf '%s\\t%s\\t%s\\n' "$bg_pid" "$dir" "$log"
 `;
-      const res = await conn.client.runChecked(`exec sh -c ${shellQuote(script)}`, {
+      const unixLaunchPlan = buildUnixShellExecution(`exec sh -c ${shellQuote(script)}`);
+      const res = await conn.client.runChecked(unixLaunchPlan.command, {
+        ...(unixLaunchPlan.input !== undefined ? { input: unixLaunchPlan.input } : {}),
         timeoutSeconds: 20,
         signal: options.signal,
       });

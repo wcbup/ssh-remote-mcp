@@ -20,8 +20,62 @@ const ENV_START = "\u001eSSH_MCP_UNIX_ENV\u001f";
 const LINES_START = "\u001eSSH_MCP_LINES\u001f";
 const FRAME_END = "\u001e";
 const MAX_TRUNCATION_RETRY_ATTEMPTS = 3;
+export const MAX_INLINE_UNIX_COMMAND_BYTES = 16_000;
 
 export type UnixUserShell = "bash" | "zsh" | "sh";
+
+export interface UnixShellExecutionPlan {
+  command: string;
+  input?: string | Buffer;
+  stdinBootstrapToken?: string;
+}
+
+export function buildUnixShellExecution(
+  wireCommand: string,
+  existingInput?: string | Buffer,
+): UnixShellExecutionPlan {
+  if (
+    existingInput !== undefined
+    || Buffer.byteLength(wireCommand, "utf8") <= MAX_INLINE_UNIX_COMMAND_BYTES
+  ) {
+    return {
+      command: wireCommand,
+      ...(existingInput !== undefined ? { input: existingInput } : {}),
+    };
+  }
+
+  const scriptBytes = Buffer.from(wireCommand, "utf8");
+  const bootToken = randomBytes(8).toString("hex");
+  const loader = [
+    "__mcp_in=$(cat && printf X) || exit 74",
+    "__mcp_in=${__mcp_in%X}",
+    '__mcp_len=$(printf \'%s\' "$__mcp_in" | wc -c | tr -d \'[:space:]\')',
+    `if [ "$__mcp_len" != "${scriptBytes.length}" ]; then printf 'Incomplete stdin payload for Unix control script [${bootToken}]: expected ${scriptBytes.length} bytes, received %s\\n' "\${__mcp_len:-0}" >&2; sleep 0.05 2>/dev/null || :; exit 74; fi`,
+    'exec sh -c "$__mcp_in"',
+  ].join("; ");
+
+  return {
+    command: `exec sh -c ${shellQuote(loader)}`,
+    input: scriptBytes,
+    stdinBootstrapToken: bootToken,
+  };
+}
+
+function verifyUnixStdinBootstrap(res: SshRunResult, bootToken?: string): SshRunResult {
+  if (bootToken) {
+    const stderrText = res.stderr.toString("utf8");
+    const marker = `Incomplete stdin payload for Unix control script [${bootToken}]`;
+    if (stderrText.includes(marker)) {
+      const line =
+        stderrText
+          .split(/\r?\n/)
+          .find((l) => l.includes(marker))
+          ?.trim() ?? marker;
+      throw new Error(line);
+    }
+  }
+  return res;
+}
 
 class TruncatedControlOutputError extends Error {
   constructor(message: string) {
@@ -143,7 +197,11 @@ export class UnixAdapter implements RemoteAdapter {
   }
 
   private runControl(script: string, options: SshRunOptions = {}): Promise<SshRunResult> {
-    return this.executor.runChecked(`exec sh -c ${shellQuote(script)}`, options);
+    const plan = buildUnixShellExecution(`exec sh -c ${shellQuote(script)}`, options.input);
+    return this.executor.runChecked(plan.command, {
+      ...options,
+      ...(plan.input !== undefined ? { input: plan.input } : {}),
+    });
   }
 
   /**
@@ -825,7 +883,7 @@ exit 0
         : this.shell;
 
     const timeoutSeconds = options.timeoutSeconds ?? 60;
-    const maxOutputBytes = options.maxOutputBytes ?? 256 * 1024;
+    const maxOutputBytes = Math.max(1_024, options.maxOutputBytes ?? 256 * 1024);
 
     const innerCommand =
       `cd -- ${shellQuote(cwd)} || { printf 'Remote cwd does not exist or is inaccessible: %s\\n' ${shellQuote(cwd)} >&2; exit 66; }; `
@@ -833,7 +891,14 @@ exit 0
 
     const controlled = options.signal !== undefined || timeoutSeconds !== undefined;
     if (!controlled) {
-      const result = await this.executor.run(innerCommand, { maxOutputBytes });
+      const plan = buildUnixShellExecution(innerCommand);
+      const result = verifyUnixStdinBootstrap(
+        await this.executor.run(plan.command, {
+          maxOutputBytes,
+          ...(plan.input !== undefined ? { input: plan.input } : {}),
+        }),
+        plan.stdinBootstrapToken,
+      );
       return {
         stdout: result.stdout.toString("utf8"),
         stderr: result.stderr.toString("utf8"),
@@ -862,9 +927,11 @@ exit 0
       'exit "$status"',
     ].join("\n");
     const wrappedCommand =
-      `if setsid -w true >/dev/null 2>&1; then `
-      + `exec setsid -w sh -c ${shellQuote(supervisor)} sh ${shellQuote(innerCommand)}; `
-      + `else exec sh -c ${shellQuote(supervisor)} sh ${shellQuote(innerCommand)}; fi`;
+      `__mcp_cmd=${shellQuote(innerCommand)}; `
+      + `if setsid -w true >/dev/null 2>&1; then `
+      + `exec setsid -w sh -c ${shellQuote(supervisor)} sh "$__mcp_cmd"; `
+      + `else exec sh -c ${shellQuote(supervisor)} sh "$__mcp_cmd"; fi`;
+    const plan = buildUnixShellExecution(wrappedCommand);
 
     const transportController = new AbortController();
     let stopReason: "aborted" | "timeout" | undefined;
@@ -901,7 +968,8 @@ exit 0
     let result: SshRunResult | undefined;
     let runError: unknown;
     try {
-      result = await this.executor.run(wrappedCommand, {
+      result = await this.executor.run(plan.command, {
+        ...(plan.input !== undefined ? { input: plan.input } : {}),
         signal: transportController.signal,
         maxOutputBytes,
       });
@@ -919,6 +987,7 @@ exit 0
     }
     if (runError) throw runError;
     if (!result) throw new Error("SSH command ended without a result");
+    verifyUnixStdinBootstrap(result, plan.stdinBootstrapToken);
     return {
       stdout: result.stdout.toString("utf8"),
       stderr: result.stderr.toString("utf8"),

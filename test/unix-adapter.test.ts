@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { selectRemoteAdapter } from "../src/adapters/detect.js";
-import { UnixAdapter } from "../src/adapters/unix.js";
+import { MAX_INLINE_UNIX_COMMAND_BYTES, UnixAdapter } from "../src/adapters/unix.js";
+import { classifyError } from "../src/errors.js";
 import type { SshExecutor, SshRunOptions, SshRunResult } from "../src/transport/types.js";
 
 const GIT_SH = "C:\\Program Files\\Git\\bin\\sh.exe";
@@ -19,9 +20,14 @@ function toPosixPath(winOrPosix: string): string {
 }
 
 /** Local POSIX sh executor backed by real sh/bash (Git Bash on Windows, /bin/sh on Unix). */
-function createLocalPosixExecutor(opts: { hideRipgrep?: boolean } = {}): SshExecutor {
+function createLocalPosixExecutor(opts: {
+  hideRipgrep?: boolean;
+  onCommand?: (cmd: string) => void;
+  truncateStdinBytes?: () => number | undefined;
+} = {}): SshExecutor {
   const shBin = process.platform === "win32" ? GIT_SH : "/bin/sh";
   const run = (command: string, options: SshRunOptions = {}): Promise<SshRunResult> => {
+    opts.onCommand?.(command);
     const effectiveCmd = opts.hideRipgrep
       ? command.replace(/\bcommand -v rg\b/g, "command -v __ssh_mcp_no_rg__")
       : command;
@@ -82,7 +88,24 @@ function createLocalPosixExecutor(opts: { hideRipgrep?: boolean } = {}): SshExec
 
       child.stdin.on("error", () => {});
       if (options.input !== undefined) {
-        child.stdin.end(options.input);
+        const rawBuf = Buffer.isBuffer(options.input)
+          ? options.input
+          : Buffer.from(options.input, "utf8");
+        const rewrittenBuf =
+          opts.hideRipgrep && command.includes("__mcp_in")
+            ? Buffer.from(
+                rawBuf
+                  .toString("utf8")
+                  .replace(/\bcommand -v rg\b/g, "command -v __ssh_mcp_no_rg__"),
+                "utf8",
+              )
+            : rawBuf;
+        const truncLimit = opts.truncateStdinBytes?.();
+        const finalBuf =
+          truncLimit !== undefined
+            ? rewrittenBuf.subarray(0, Math.min(rewrittenBuf.length, truncLimit))
+            : rewrittenBuf;
+        child.stdin.end(finalBuf);
       } else {
         child.stdin.end();
       }
@@ -318,5 +341,53 @@ describe.skipIf(!HAS_POSIX_SH)("UnixAdapter (real POSIX sh / bash)", () => {
       const foundSlash = await activeAdapter.findEntries(repoPosix, "**/", 50);
       expect(foundSlash.length).toBeGreaterThanOrEqual(3);
     }
+  });
+
+  it("streams oversized >20KB Unix commands via O(1) POSIX stdin bootstrapper without exceeding SSH2 35KB packet limit", async () => {
+    let lastWireCmd = "";
+    let truncBytes: number | undefined;
+    const trackedAdapter = new UnixAdapter(
+      createLocalPosixExecutor({
+        onCommand: (c) => {
+          lastWireCmd = c;
+        },
+        truncateStdinBytes: () => truncBytes,
+      }),
+      "sh",
+    );
+
+    // 450 single-quoted UTF-8 lines (>14KB raw, >22KB shell-quoted -> overflows MAX_INLINE_UNIX_COMMAND_BYTES)
+    const filler = Array.from(
+      { length: 450 },
+      (_, i) => `exec_v_${i}='排查段_${i}_${(i * 8191).toString(36)}'`,
+    ).join("\n");
+    const bigUnixCmd = [
+      filler,
+      'printf "UNIX_SCOPE=%s_%s\\n" "${__mcp_in:-CLEAN}" "${__mcp_len:-CLEAN}"',
+      'printf "UNIX_UTF8=%s|%s\\n" "$exec_v_0" "$exec_v_449"',
+      "exit 23",
+    ].join("\n");
+
+    const res = await trackedAdapter.exec(bigUnixCmd, tmpPosixDir, { timeoutSeconds: 20 });
+    expect(Buffer.byteLength(lastWireCmd, "utf8")).toBeLessThan(600);
+    expect(Buffer.byteLength(lastWireCmd, "utf8")).toBeLessThan(MAX_INLINE_UNIX_COMMAND_BYTES);
+    expect(res.exitCode).toBe(23);
+    expect(res.stderr).toBe("");
+    expect(res.stdout).toContain("UNIX_SCOPE=CLEAN_CLEAN");
+    expect(res.stdout).toContain("排查段_0_0|排查段_449_");
+
+    // Truncated stdin during Unix bootstrap must fail closed as REMOTE_ERROR (never fake exitCode 74)
+    truncBytes = 96;
+    let errCaught: unknown;
+    try {
+      await trackedAdapter.exec(bigUnixCmd, tmpPosixDir, { timeoutSeconds: 20 });
+    } catch (err) {
+      errCaught = err;
+    } finally {
+      truncBytes = undefined;
+    }
+    expect(errCaught).toBeInstanceOf(Error);
+    expect((errCaught as Error).message).toMatch(/Incomplete stdin payload for Unix control script/);
+    expect(classifyError(errCaught)).toBe("REMOTE_ERROR");
   });
 });
