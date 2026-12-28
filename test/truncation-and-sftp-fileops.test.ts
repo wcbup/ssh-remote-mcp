@@ -7,10 +7,15 @@ import { join } from "node:path";
 import type { SFTPWrapper, Stats } from "ssh2";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { UnixAdapter } from "../src/adapters/unix.js";
-import { WindowsAdapter } from "../src/adapters/windows.js";
+import {
+  buildPowerShellExecution,
+  MAX_ENCODED_POWERSHELL_CHARS,
+  WindowsAdapter,
+} from "../src/adapters/windows.js";
 import { classifyError } from "../src/errors.js";
 import { editRemoteFile, readRemoteFile, writeRemoteFile } from "../src/ops/file-ops.js";
 import { sftpAtomicRename } from "../src/ops/transfer.js";
+import { SshCompletionFrameFilter } from "../src/transport/completion.js";
 import { createSshTransport } from "../src/transport/factory.js";
 import { ConnectionPool, type PooledConnection } from "../src/transport/pool.js";
 import {
@@ -143,11 +148,14 @@ function createFaultInjectingPosixExecutor(getFault: () => FaultRule | undefined
 function createFaultInjectingPowerShellExecutor(getFault: () => FaultRule | undefined): {
   executor: SshExecutor;
   callCount: () => number;
+  lastCommand: () => string;
 } {
   let calls = 0;
+  let lastCmd = "";
 
   const run = (command: string, options: SshRunOptions = {}): Promise<SshRunResult> => {
     calls++;
+    lastCmd = command;
     const fault = getFault();
     const applyFault = Boolean(fault && fault.remaining > 0);
     if (applyFault && fault) {
@@ -161,8 +169,18 @@ function createFaultInjectingPowerShellExecutor(getFault: () => FaultRule | unde
 
     const args = psMatch[2]!.split(/\s+/);
     const encIdx = args.findIndex((a) => a.toLowerCase() === "-encodedcommand");
-    const decodedScript =
+    const outerDecoded =
       encIdx >= 0 && args[encIdx + 1] ? decodeEncodedPowerShellBody(args[encIdx + 1]!) : "";
+    const stdinText =
+      outerDecoded.includes("OpenStandardInput") && options.input !== undefined
+        ? Buffer.isBuffer(options.input)
+          ? options.input.toString("utf8")
+          : options.input
+        : "";
+    const decodedScript = stdinText || outerDecoded;
+    const completionFilter = options.completion
+      ? new SshCompletionFrameFilter(options.completion)
+      : undefined;
 
     return new Promise((resolvePromise, reject) => {
       const child = spawn(psMatch[1]!, args, {
@@ -171,11 +189,26 @@ function createFaultInjectingPowerShellExecutor(getFault: () => FaultRule | unde
       });
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
+      let completionExitCode: number | null | undefined;
 
       child.stdout.on("data", (d: Buffer) => stdout.push(d));
-      child.stderr.on("data", (d: Buffer) => stderr.push(d));
+      child.stderr.on("data", (d: Buffer) => {
+        if (!completionFilter) {
+          stderr.push(d);
+          return;
+        }
+        const filtered = completionFilter.push(d);
+        if (filtered.data.length > 0) stderr.push(filtered.data);
+        if (filtered.completion && completionExitCode === undefined) {
+          completionExitCode = filtered.completion.exitCode;
+        }
+      });
       child.on("error", reject);
       child.on("close", (code) => {
+        if (completionFilter) {
+          const tail = completionFilter.flush();
+          if (tail.length > 0) stderr.push(tail);
+        }
         let out = Buffer.concat(stdout);
         if (applyFault && fault?.truncateStdoutBytes !== undefined) {
           const hasDrainHold = decodedScript.includes("Start-Sleep -Milliseconds 50");
@@ -186,7 +219,7 @@ function createFaultInjectingPowerShellExecutor(getFault: () => FaultRule | unde
         resolvePromise({
           stdout: out,
           stderr: Buffer.concat(stderr),
-          exitCode: code,
+          exitCode: completionExitCode !== undefined ? completionExitCode ?? code : code,
         });
       });
 
@@ -208,6 +241,7 @@ function createFaultInjectingPowerShellExecutor(getFault: () => FaultRule | unde
 
   return {
     callCount: () => calls,
+    lastCommand: () => lastCmd,
     executor: {
       run,
       async runChecked(command, options) {
@@ -1192,5 +1226,138 @@ describe.skipIf(!IS_WIN)(
         /Remote stdout stream was truncated before EOF/,
       );
     }, 35_000);
+
+    it("executes large >20KB PowerShell scripts and >500-char grep patterns via stdin bootstrapper (req-f96e2a regression)", async () => {
+      const dir = makeTmpDir();
+      const logFile = join(dir, "easyconnect.log");
+      writeFileSync(logFile, "line1: init\r\nline2: 奇安信_深信服_TARGET_HIT\r\nline3: done\r\n", "utf8");
+
+      let currentFault: FaultRule | undefined;
+      const { executor, lastCommand } = createFaultInjectingPowerShellExecutor(() => currentFault);
+      const adapter = new WindowsAdapter(executor, "powershell");
+
+      // 1. Reproduce & far exceed req-f96e2a (~25KB diverse PowerShell script + Unicode + native exit code + child stdin EOF + scope check)
+      const filler = Array.from(
+        { length: 550 },
+        (_, i) => `$entry_${i} = "诊断项_${i}_${(i * 65537).toString(36)}_sangfor_qax";`,
+      ).join("\n");
+      const hugeCommand = [
+        filler,
+        `Write-Output "SCOPE_CLEAN=$($null -eq $__s)_$($null -eq $__b)_$($null -eq $__o)_$($null -eq $__n)_$($null -eq $__src)_$($null -eq $__data)"`,
+        `Write-Output "UNICODE_OK=$entry_0|$entry_549|奇安信|深信服"`,
+        `& findstr.exe "nonexistent_stdin_probe"`,
+        `Write-Output "CHILD_STDIN_EOF_RC=$LASTEXITCODE"`,
+        `cmd.exe /c "exit 23"`,
+      ].join("\n");
+      expect(hugeCommand.length).toBeGreaterThan(20_000);
+
+      const execRes = await adapter.exec(hugeCommand, dir, { timeoutSeconds: 30 });
+      expect(lastCommand().length).toBeLessThan(1_800);
+      expect(lastCommand().length).toBeLessThan(MAX_ENCODED_POWERSHELL_CHARS);
+      expect(execRes.exitCode).toBe(23);
+      expect(execRes.stderr).toBe("");
+      expect(execRes.stdout).toContain("SCOPE_CLEAN=True_True_True_True_True_True");
+      expect(execRes.stdout).toContain("奇安信|深信服");
+      expect(execRes.stdout).toContain("CHILD_STDIN_EOF_RC=1");
+
+      // 1b. Also exercise real cmd.exe /d /s /c DefaultShell launch path (Windows OpenSSH default 8191-char limit)
+      const cmdPlan = buildPowerShellExecution("powershell", `${filler}\nWrite-Output "VIA_CMD_EXE_OK"`);
+      expect(cmdPlan.command.length).toBeLessThan(1_800);
+      const viaCmdRes = await new Promise<SshRunResult>((resolvePromise, reject) => {
+        const child = spawn("cmd.exe", ["/d", "/s", "/c", cmdPlan.command], {
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        });
+        const out: Buffer[] = [];
+        const err: Buffer[] = [];
+        child.stdout.on("data", (d: Buffer) => out.push(d));
+        child.stderr.on("data", (d: Buffer) => err.push(d));
+        child.on("error", reject);
+        child.on("close", (code) =>
+          resolvePromise({
+            stdout: Buffer.concat(out),
+            stderr: Buffer.concat(err),
+            exitCode: code,
+          }),
+        );
+        child.stdin.end(cmdPlan.input);
+      });
+      expect(viaCmdRes.exitCode).toBe(0);
+      expect(viaCmdRes.stderr.toString("utf8")).toBe("");
+      expect(viaCmdRes.stdout.toString("utf8")).toContain("VIA_CMD_EXE_OK");
+
+      // 2. Partial/truncated stdin on unchecked ssh_exec MUST fail closed as REMOTE_ERROR (never fake exitCode 74!)
+      currentFault = {
+        remaining: 1,
+        truncateStdinBytes: 120,
+      };
+      let caughtErr: unknown;
+      try {
+        await adapter.exec(hugeCommand, dir, { timeoutSeconds: 30 });
+      } catch (err) {
+        caughtErr = err;
+      }
+      expect(caughtErr).toBeInstanceOf(Error);
+      expect((caughtErr as Error).message).toMatch(
+        /Incomplete stdin payload for PowerShell control script/,
+      );
+      expect(classifyError(caughtErr)).toBe("REMOTE_ERROR");
+
+      // Whereas a user script genuinely exiting 74 (even via stdin bootstrapper) still returns exitCode=74 normally
+      const userExit74 = `${filler}\nWrite-Output "USER_74"\nexit 74`;
+      const res74 = await adapter.exec(userExit74, dir, { timeoutSeconds: 30 });
+      expect(res74.exitCode).toBe(74);
+      expect(res74.stdout).toContain("USER_74");
+
+      // 3. Large >600-char multi-branch regex in WindowsAdapter.grep overflows into stdin bootstrapper & still recovers from stdout truncation
+      const branches = Array.from(
+        { length: 70 },
+        (_, i) => `unmatched_branch_${i}_${(i * 9973).toString(36)}`,
+      );
+      branches.push("奇安信_深信服_TARGET_HIT");
+      const longPattern = branches.join("|");
+      expect(longPattern.length).toBeGreaterThan(600);
+
+      currentFault = {
+        remaining: 1,
+        truncateStdoutBytes: 0,
+        recoverWhenDrainHoldPresent: true,
+      };
+      const matches = await adapter.grep(dir, longPattern, {
+        limit: 20,
+        glob: "*.log",
+      });
+      expect(lastCommand().length).toBeLessThan(1_800);
+      expect(matches).toHaveLength(1);
+      expect(matches[0]?.lineNumber).toBe(2);
+      expect(matches[0]?.line).toContain("奇安信_深信服_TARGET_HIT");
+
+      // 4. Chained OpenStandardInput framing: oversized script + binary trailing stdin payload
+      const binaryBytes = Buffer.from(
+        Array.from({ length: 32_768 }, (_, i) => (i * 73 + 19) & 0xff),
+      );
+      const expectedSha = createHash("sha256").update(binaryBytes).digest("hex");
+      const chainedScript = [
+        filler,
+        "$in = [Console]::OpenStandardInput()",
+        `$rem = ${binaryBytes.length}`,
+        "$ms = New-Object IO.MemoryStream",
+        "$buf = New-Object byte[] 8192",
+        "while ($rem -gt 0) {",
+        "  $r = $in.Read($buf, 0, [Math]::Min($buf.Length, $rem))",
+        "  if ($r -le 0) { throw 'unexpected EOF on chained binary payload' }",
+        "  $ms.Write($buf, 0, $r)",
+        "  $rem -= $r",
+        "}",
+        "$sha = [Security.Cryptography.SHA256]::Create()",
+        "[Console]::Out.Write(([BitConverter]::ToString($sha.ComputeHash($ms.ToArray()))).Replace('-', '').ToLowerInvariant())",
+      ].join("\n");
+      const chainedPlan = buildPowerShellExecution("powershell", chainedScript, binaryBytes);
+      expect(chainedPlan.command.length).toBeLessThan(1_800);
+      const chainedRes = await executor.runChecked(chainedPlan.command, {
+        input: chainedPlan.input,
+      });
+      expect(chainedRes.stdout.toString("utf8").trim()).toBe(expectedSha);
+    }, 40_000);
   },
 );

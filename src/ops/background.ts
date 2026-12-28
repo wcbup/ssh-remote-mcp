@@ -1,6 +1,10 @@
 import { randomBytes } from "node:crypto";
 import type { RemotePlatform, RemoteShell } from "../adapters/types.js";
-import { buildPowerShellInvocation, utf8BytesExpression } from "../adapters/windows.js";
+import {
+  buildPowerShellExecution,
+  encodePowerShell,
+  utf8BytesExpression,
+} from "../adapters/windows.js";
 import { resolveExplicitRemotePath, shellQuote } from "../config/target.js";
 import type { ConnectionPool, PooledConnection } from "../transport/pool.js";
 
@@ -165,30 +169,55 @@ printf '%s\\t%s\\t%s\\n' "$bg_pid" "$dir" "$log"
           : "powershell";
     const psExe = shell === "pwsh" ? "pwsh.exe" : "powershell.exe";
     const runnerScript = [
-      "param([string]$LogPath, [string]$ExitPath)",
       "$ErrorActionPreference = 'Continue'",
-      "$utf8 = New-Object System.Text.UTF8Encoding($false)",
-      "[Console]::OutputEncoding = $utf8",
-      "$OutputEncoding = $utf8",
+      "$ProgressPreference = 'SilentlyContinue'",
+      "$__utf8 = New-Object System.Text.UTF8Encoding($false)",
+      "[Console]::OutputEncoding = $__utf8",
+      "$OutputEncoding = $__utf8",
+      `$__dir = Join-Path ([IO.Path]::GetTempPath()) 'ssh-mcp-bg-${jobId}'`,
+      "$__logPath = Join-Path $__dir 'output.log'",
+      "$__exitPath = Join-Path $__dir 'exit_code'",
+      "$__commandPath = Join-Path $__dir 'command.ps1'",
       `Set-Location -LiteralPath (${utf8BytesExpression(cwd)})`,
       "$global:LASTEXITCODE = 0",
-      "$rc = 0",
-      "try {",
-      `  $cmd = ${utf8BytesExpression(input.command)}`,
-      "  & ([ScriptBlock]::Create($cmd)) *>> $LogPath",
-      "  if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $rc = [int]$global:LASTEXITCODE }",
-      "} catch {",
-      "  [IO.File]::AppendAllText($LogPath, ($_.Exception.Message + [Environment]::NewLine), $utf8)",
-      "  $rc = 1",
+      "$__rc = 0",
+      "$__fs = [IO.File]::Open($__logPath, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)",
+      "$__sw = New-Object IO.StreamWriter($__fs, $__utf8)",
+      "$__sw.AutoFlush = $true",
+      "$__writeRecord = {",
+      "  param($__item)",
+      "  if ($null -eq $__item) { return }",
+      "  if ($__item -is [string]) { $__sw.WriteLine($__item) }",
+      "  elseif ($__item -is [System.Management.Automation.ErrorRecord] -and $__item.Exception -is [System.Management.Automation.RemoteException]) { $__sw.WriteLine($__item.Exception.Message) }",
+      "  else { $__sw.WriteLine((($__item | Out-String).TrimEnd([char]13, [char]10))) }",
       "}",
-      "[IO.File]::WriteAllText($ExitPath, [string]$rc, $utf8)",
-      "exit $rc",
+      "try {",
+      "  try {",
+      "    & $__commandPath *>&1 | ForEach-Object { & $__writeRecord $_ }",
+      "  } catch [System.Management.Automation.PSSecurityException] {",
+      "    $__cmd = [IO.File]::ReadAllText($__commandPath, $__utf8)",
+      "    & ([ScriptBlock]::Create($__cmd)) *>&1 | ForEach-Object { & $__writeRecord $_ }",
+      "  }",
+      "  if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $__rc = [int]$global:LASTEXITCODE }",
+      "} catch {",
+      "  $__sw.WriteLine($_.Exception.Message)",
+      "  $__rc = 1",
+      "} finally {",
+      "  try { $__sw.Dispose() } catch {}",
+      "  try { $__fs.Dispose() } catch {}",
+      "  if (-not [IO.File]::Exists($__exitPath)) {",
+      "    [IO.File]::WriteAllText($__exitPath, [string]$__rc, $__utf8)",
+      "  }",
+      "}",
+      "exit $__rc",
     ].join("\n");
+    const encodedRunner = encodePowerShell(runnerScript);
 
     const launcherScript = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
+$utf8Bom = New-Object System.Text.UTF8Encoding($true)
 [Console]::OutputEncoding = $utf8
 $OutputEncoding = $utf8
 $cwd = ${utf8BytesExpression(cwd)}
@@ -196,17 +225,18 @@ if (-not [IO.Directory]::Exists($cwd)) { throw "Remote cwd does not exist: $cwd"
 $dir = Join-Path ([IO.Path]::GetTempPath()) 'ssh-mcp-bg-${jobId}'
 [IO.Directory]::CreateDirectory($dir) | Out-Null
 $logPath = Join-Path $dir 'output.log'
-$exitPath = Join-Path $dir 'exit_code'
 $statePath = Join-Path $dir 'state'
-$runnerPath = Join-Path $dir 'run.ps1'
+$commandPath = Join-Path $dir 'command.ps1'
 [IO.File]::WriteAllText($logPath, '', $utf8)
-[IO.File]::WriteAllText($runnerPath, (${utf8BytesExpression(runnerScript)}), $utf8)
-$proc = Start-Process -FilePath '${psExe}' -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-File', $runnerPath, '-LogPath', $logPath, '-ExitPath', $exitPath) -WorkingDirectory $cwd -WindowStyle Hidden -PassThru
+[IO.File]::WriteAllText($commandPath, (${utf8BytesExpression(input.command)}), $utf8Bom)
+$proc = Start-Process -FilePath '${psExe}' -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','${encodedRunner}') -WorkingDirectory $cwd -WindowStyle Hidden -PassThru
 $startedTicks = $proc.StartTime.ToUniversalTime().Ticks
 [IO.File]::WriteAllText($statePath, "$($proc.Id) $startedTicks", $utf8)
 [Console]::Out.WriteLine("$($proc.Id)\`t$dir\`t$logPath")
 `;
-    const res = await conn.client.runChecked(buildPowerShellInvocation(shell, launcherScript), {
+    const launchPlan = buildPowerShellExecution(shell, launcherScript);
+    const res = await conn.client.runChecked(launchPlan.command, {
+      input: launchPlan.input,
       timeoutSeconds: 20,
       signal: options.signal,
     });
@@ -383,7 +413,9 @@ $hBytes = $utf8.GetBytes($header)
 $stdout.Write($hBytes, 0, $hBytes.Length)
 if ($outBytes.Length -gt 0) { $stdout.Write($outBytes, 0, $outBytes.Length) }
 `;
-    const res = await conn.client.runChecked(buildPowerShellInvocation(record.shell, psScript), {
+    const statusPlan = buildPowerShellExecution(record.shell, psScript);
+    const res = await conn.client.runChecked(statusPlan.command, {
+      input: statusPlan.input,
       timeoutSeconds: 20,
       signal: options.signal,
     });
@@ -520,7 +552,9 @@ if (${cleanup ? "$true" : "$false"}) {
 }
 [Console]::Out.WriteLine("$delivered\`t$alreadyExited\`t$cleaned")
 `;
-    const res = await conn.client.runChecked(buildPowerShellInvocation(record.shell, psScript), {
+    const killPlan = buildPowerShellExecution(record.shell, psScript);
+    const res = await conn.client.runChecked(killPlan.command, {
+      input: killPlan.input,
       timeoutSeconds: 15,
       signal: options.abortSignal,
     });

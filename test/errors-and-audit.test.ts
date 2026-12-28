@@ -2,6 +2,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  buildPowerShellExecution,
+  buildPowerShellInvocation,
+  MAX_ENCODED_POWERSHELL_CHARS,
+} from "../src/adapters/windows.js";
 import { AuditLogger } from "../src/audit/logger.js";
 import {
   classifyError,
@@ -60,6 +65,20 @@ describe("error classification and formatting", () => {
     ).toBe("REMOTE_ERROR");
     expect(
       classifyError(
+        new Error(
+          "Incomplete stdin payload for PowerShell control script [deadbeef01020304]: expected 14200 bytes, received 128",
+        ),
+      ),
+    ).toBe("REMOTE_ERROR");
+    expect(
+      classifyError(
+        new Error(
+          "SSH command failed (74): Incomplete stdin payload for PowerShell control script [deadbeef01020304]: expected 14200 bytes, received 128",
+        ),
+      ),
+    ).toBe("REMOTE_ERROR");
+    expect(
+      classifyError(
         new Error("Remote file is too large for in-memory text editing (40000000 bytes > 33554432 bytes): /app/big.log"),
       ),
     ).toBe("REMOTE_ERROR");
@@ -108,6 +127,40 @@ describe("error classification and formatting", () => {
         new Error('SSH command failed (1): 调用“Replace”并传入“4”个参数时发生异常：“The path is empty.”'),
       ),
     ).toBe("MCP_INTERNAL_ERROR");
+    expect(
+      classifyError(new Error("PowerShell control script exceeds Windows command-line limit")),
+    ).toBe("MCP_INTERNAL_ERROR");
+  });
+
+  it("keeps short PowerShell scripts inline and switches oversized scripts to O(1) stdin bootstrap", () => {
+    const shortPlan = buildPowerShellExecution("powershell", "Write-Output 'short'");
+    expect(shortPlan.input).toBeUndefined();
+    expect(shortPlan.stdinBootstrapToken).toBeUndefined();
+    expect(shortPlan.command).toContain("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ");
+
+    // Construct an incompressible >10KB script that overflows inline buildPowerShellInvocation (>7500 encoded chars)
+    const diverseTokens = Array.from(
+      { length: 400 },
+      (_, i) => `$var_${i} = '奇安信_深信服_${(i * 7919).toString(36)}_${(i * 104729).toString(16)}'`,
+    ).join("\n");
+    expect(() => buildPowerShellInvocation("powershell", diverseTokens)).toThrow(
+      /PowerShell control script exceeds Windows command-line limit/,
+    );
+
+    const overflowPlan = buildPowerShellExecution("pwsh", diverseTokens);
+    expect(overflowPlan.command).toMatch(/^pwsh\.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand /);
+    expect(overflowPlan.command.length).toBeLessThan(1_800);
+    expect(overflowPlan.command.length).toBeLessThan(MAX_ENCODED_POWERSHELL_CHARS);
+    expect(overflowPlan.stdinBootstrapToken).toMatch(/^[a-f0-9]{16}$/);
+    expect(Buffer.isBuffer(overflowPlan.input)).toBe(true);
+    expect((overflowPlan.input as Buffer).toString("utf8")).toBe(diverseTokens);
+
+    // Chained existingInput is preserved immediately after exact-length script bytes
+    const trailingPayload = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0xff]);
+    const chainedPlan = buildPowerShellExecution("powershell", diverseTokens, trailingPayload);
+    const expectedScriptBytes = Buffer.from(diverseTokens, "utf8");
+    expect(Buffer.isBuffer(chainedPlan.input)).toBe(true);
+    expect(chainedPlan.input).toEqual(Buffer.concat([expectedScriptBytes, trailingPayload]));
   });
 
   it("includes inline bug-reporting guidance only for MCP_INTERNAL_ERROR", () => {

@@ -26,6 +26,14 @@ import type {
 const WINDOWS_SHELL_COMPLETION_GRACE_MS = 100;
 const WINDOWS_SHELL_COMPLETION_PREFIX = "SSH_MCP_WIN_DONE";
 const MAX_TRUNCATION_RETRY_ATTEMPTS = 3;
+const GZIP_POWERSHELL_THRESHOLD_CHARS = 6_000;
+export const MAX_ENCODED_POWERSHELL_CHARS = 7_500;
+
+export interface PowerShellExecutionPlan {
+  command: string;
+  input?: string | Buffer;
+  stdinBootstrapToken?: string;
+}
 
 class TruncatedControlOutputError extends Error {
   constructor(message: string) {
@@ -55,27 +63,89 @@ export function encodePowerShell(script: string): string {
   return Buffer.from(script, "utf16le").toString("base64");
 }
 
+function tryEncodeInlinePowerShell(script: string): string | undefined {
+  // Each UTF-16 code unit expands by 8/3 in UTF-16LE Base64; skip the throwaway
+  // uncompressed allocation when script length is guaranteed to exceed the Gzip threshold.
+  let encoded =
+    script.length * 8 <= GZIP_POWERSHELL_THRESHOLD_CHARS * 3
+      ? encodePowerShell(script)
+      : undefined;
+  if (encoded === undefined || encoded.length > GZIP_POWERSHELL_THRESHOLD_CHARS) {
+    const compressed = gzipSync(Buffer.from(script, "utf8")).toString("base64");
+    const loader = [
+      "$ProgressPreference='SilentlyContinue'",
+      `$__data=[Convert]::FromBase64String('${compressed}')`,
+      "$__in=New-Object IO.MemoryStream(,$__data)",
+      "$__gzip=New-Object IO.Compression.GzipStream($__in,[IO.Compression.CompressionMode]::Decompress)",
+      "$__reader=New-Object IO.StreamReader($__gzip,[Text.Encoding]::UTF8)",
+      "try{$__src=$__reader.ReadToEnd()}finally{$__reader.Dispose();$__gzip.Dispose();$__in.Dispose()}",
+      "Remove-Variable __data,__in,__gzip,__reader -ErrorAction SilentlyContinue",
+      "&([ScriptBlock]::Create(($__src,(Remove-Variable __src -ErrorAction SilentlyContinue))[0]))",
+    ].join(";");
+    encoded = encodePowerShell(loader);
+  }
+  return encoded.length <= MAX_ENCODED_POWERSHELL_CHARS ? encoded : undefined;
+}
+
 export function buildPowerShellInvocation(
   shell: RemoteShell,
   script: string,
 ): string {
-  let encoded = encodePowerShell(script);
-  if (encoded.length > 6_000) {
-    const compressed = gzipSync(Buffer.from(script, "utf8")).toString("base64");
-    const loader = `
-$data = [Convert]::FromBase64String('${compressed}')
-$inputStream = New-Object IO.MemoryStream(,$data)
-$gzip = New-Object IO.Compression.GzipStream($inputStream, [IO.Compression.CompressionMode]::Decompress)
-$reader = New-Object IO.StreamReader($gzip, [Text.Encoding]::UTF8)
-try { $source = $reader.ReadToEnd() } finally { $reader.Dispose(); $gzip.Dispose(); $inputStream.Dispose() }
-& ([ScriptBlock]::Create($source))
-`;
-    encoded = encodePowerShell(loader);
-  }
-  if (encoded.length > 7_500) {
+  const encoded = tryEncodeInlinePowerShell(script);
+  if (encoded === undefined) {
     throw new Error("PowerShell control script exceeds Windows command-line limit");
   }
   return `${powerShellExecutable(shell)} -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encoded}`;
+}
+
+export function buildPowerShellExecution(
+  shell: RemoteShell,
+  script: string,
+  existingInput?: string | Buffer,
+): PowerShellExecutionPlan {
+  const exe = powerShellExecutable(shell);
+  const inlineEncoded = tryEncodeInlinePowerShell(script);
+  if (inlineEncoded !== undefined) {
+    return {
+      command: `${exe} -NoLogo -NoProfile -NonInteractive -EncodedCommand ${inlineEncoded}`,
+      ...(existingInput !== undefined ? { input: existingInput } : {}),
+    };
+  }
+
+  const scriptBytes = Buffer.from(script, "utf8");
+  const bootToken = randomBytes(8).toString("hex");
+  const loader = [
+    "$ProgressPreference='SilentlyContinue'",
+    "$ErrorActionPreference='Stop'",
+    "$__s=[Console]::OpenStandardInput()",
+    `$__b=New-Object byte[] ${scriptBytes.length}`,
+    "$__o=0",
+    `while($__o -lt ${scriptBytes.length}){$__n=$__s.Read($__b,$__o,${scriptBytes.length}-$__o);if($__n -le 0){[Console]::Error.WriteLine("Incomplete stdin payload for PowerShell control script [${bootToken}]: expected ${scriptBytes.length} bytes, received $__o");[Console]::Error.Flush();Start-Sleep -Milliseconds 50;exit 74};$__o+=$__n}`,
+    "$__src=[Text.Encoding]::UTF8.GetString($__b)",
+    "Remove-Variable __s,__b,__o,__n -ErrorAction SilentlyContinue",
+    "&([ScriptBlock]::Create(($__src,(Remove-Variable __src -ErrorAction SilentlyContinue))[0]))",
+  ].join(";");
+  const encodedLoader = encodePowerShell(loader);
+  if (encodedLoader.length > MAX_ENCODED_POWERSHELL_CHARS) {
+    throw new Error("PowerShell control script exceeds Windows command-line limit");
+  }
+
+  const existingBuffer =
+    existingInput === undefined
+      ? undefined
+      : Buffer.isBuffer(existingInput)
+        ? existingInput
+        : Buffer.from(existingInput, "utf8");
+  const combinedInput =
+    existingBuffer && existingBuffer.length > 0
+      ? Buffer.concat([scriptBytes, existingBuffer])
+      : scriptBytes;
+
+  return {
+    command: `${exe} -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encodedLoader}`,
+    input: combinedInput,
+    stdinBootstrapToken: bootToken,
+  };
 }
 
 export function utf8BytesExpression(value: string): string {
@@ -224,23 +294,49 @@ export class WindowsAdapter implements RemoteAdapter {
   ) {}
 
   private async runControlledPowerShell(
-    buildCommand: (hooks?: PowerShellHooks) => string,
+    buildPlan: (hooks?: PowerShellHooks) => PowerShellExecutionPlan,
     options: SshRunOptions,
     checked: boolean,
   ): Promise<SshRunResult> {
-    const { signal, timeoutSeconds, ...runOptions } = options;
+    const { signal, timeoutSeconds, input: _originalInput, ...restRunOptions } = options;
     if (signal?.aborted) throw new Error("aborted");
+
+    const verifyStdinBootstrap = (res: SshRunResult, bootToken?: string): SshRunResult => {
+      if (bootToken) {
+        const stderrText = res.stderr.toString("utf8");
+        const marker = `Incomplete stdin payload for PowerShell control script [${bootToken}]`;
+        if (stderrText.includes(marker)) {
+          const line =
+            stderrText
+              .split(/\r?\n/)
+              .find((l) => l.includes(marker))
+              ?.trim() ?? marker;
+          throw new Error(line);
+        }
+      }
+      return res;
+    };
 
     const controlled = signal !== undefined || timeoutSeconds !== undefined;
     if (!controlled) {
-      return checked
-        ? this.executor.runChecked(buildCommand(), runOptions)
-        : this.executor.run(buildCommand(), runOptions);
+      const plan = buildPlan();
+      const runOptions: SshRunOptions = {
+        ...restRunOptions,
+        ...(plan.input !== undefined ? { input: plan.input } : {}),
+      };
+      const res = checked
+        ? await this.executor.runChecked(plan.command, runOptions)
+        : await this.executor.run(plan.command, runOptions);
+      return verifyStdinBootstrap(res, plan.stdinBootstrapToken);
     }
 
     const token = randomBytes(12).toString("hex");
     const transportController = new AbortController();
-    const command = buildCommand(buildProcessControlHooks(token));
+    const plan = buildPlan(buildProcessControlHooks(token));
+    const runOptions: SshRunOptions = {
+      ...restRunOptions,
+      ...(plan.input !== undefined ? { input: plan.input } : {}),
+    };
     let stopReason: "aborted" | "timeout" | undefined;
     let stopPromise: Promise<void> | undefined;
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
@@ -277,8 +373,14 @@ export class WindowsAdapter implements RemoteAdapter {
     let runError: unknown;
     try {
       result = checked
-        ? await this.executor.runChecked(command, { ...runOptions, signal: transportController.signal })
-        : await this.executor.run(command, { ...runOptions, signal: transportController.signal });
+        ? await this.executor.runChecked(plan.command, {
+            ...runOptions,
+            signal: transportController.signal,
+          })
+        : await this.executor.run(plan.command, {
+            ...runOptions,
+            signal: transportController.signal,
+          });
     } catch (error) {
       runError = error;
     } finally {
@@ -293,15 +395,16 @@ export class WindowsAdapter implements RemoteAdapter {
     }
     if (runError) throw runError;
     if (!result) throw new Error("SSH command ended without a result");
-    return result;
+    return verifyStdinBootstrap(result, plan.stdinBootstrapToken);
   }
 
   private runScript(script: string, options: SshRunOptions = {}, checked = true): Promise<SshRunResult> {
     return this.runControlledPowerShell(
       (hooks) =>
-        buildPowerShellInvocation(
+        buildPowerShellExecution(
           this.shell,
           wrappedPowerShellScript(applyHooks(script, hooks)),
+          options.input,
         ),
       options,
       checked,
@@ -829,7 +932,7 @@ while ($files.Count -gt 0 -and $count -lt ${safeLimit}) {
         ? options.shellOverride
         : this.shell;
     const timeoutSeconds = options.timeoutSeconds ?? 60;
-    const maxOutputBytes = options.maxOutputBytes ?? 256 * 1024;
+    const maxOutputBytes = Math.max(1_024, options.maxOutputBytes ?? 256 * 1024);
     const completionToken = randomBytes(16).toString("hex");
 
     const buildBody = (hooks?: PowerShellHooks) => {
@@ -860,7 +963,7 @@ if ($commandCompleted) { exit $commandExitCode }
         before: hooks?.before,
         finally: `${hooks?.finally ?? ""}\n${buildShellCompletionScript(completionToken)}`,
       };
-      return buildPowerShellInvocation(
+      return buildPowerShellExecution(
         selectedShell,
         wrappedPowerShellScript(applyHooks(commandBody, effectiveHooks)),
       );

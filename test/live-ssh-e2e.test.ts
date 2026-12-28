@@ -1242,20 +1242,47 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     }
   });
 
-  it("runs detached background jobs that survive ssh_disconnect and can be tailed and killed", async () => {
+  it("runs detached background jobs (including >4KB commands) that survive ssh_disconnect and can be tailed and killed", async () => {
+    const fillerStatements = Array.from({ length: 120 }, (_, i) =>
+      IS_WIN
+        ? `$bg_var_${i} = 'bg_segment_${i}_${(i * 4099).toString(36)}'`
+        : `bg_var_${i}='bg_segment_${i}_${(i * 4099).toString(36)}'`,
+    ).join("; ");
+    const largeBgCommand = `${fillerStatements}; ${echoCmd("BG_STARTED_LARGE")}; ${sleepCmd(20)}; ${echoCmd("BG_DONE")}`;
+    expect(largeBgCommand.length).toBeGreaterThan(4_000);
+
     const startRes = await mcpClient.callTool({
       name: "ssh_bg_start",
       arguments: {
         target: "main-box",
         cwd: remoteSandbox,
         label: "bg-ticker",
-        command: `${echoCmd("BG_STARTED")}; ${sleepCmd(20)}; ${echoCmd("BG_DONE")}`,
+        command: largeBgCommand,
       },
     });
-    expect(startRes.isError).not.toBe(true);
+    expect(startRes.isError, getText(startRes as never)).not.toBe(true);
     const job = JSON.parse(getText(startRes as never));
     expect(job.jobId).toMatch(/^bg-/);
     expect(job.pid).toBeGreaterThan(0);
+
+    // Also verify large >15KB synchronous ssh_exec command over live SSH2 transport (req-f96e2a regression)
+    const execFiller = Array.from({ length: 350 }, (_, i) =>
+      IS_WIN
+        ? `$exec_v_${i} = '排查段_${i}_${(i * 8191).toString(36)}'`
+        : `exec_v_${i}='排查段_${i}_${(i * 8191).toString(36)}'`,
+    ).join("\n");
+    const largeExecRes = await mcpClient.callTool({
+      name: "ssh_exec",
+      arguments: {
+        target: "main-box",
+        cwd: remoteSandbox,
+        command: `${execFiller}\n${echoCmd("LARGE_SSH_EXEC_E2E_OK")}`,
+        ...(IS_WIN ? { shell: "powershell" } : {}),
+      },
+    });
+    expect(largeExecRes.isError, getText(largeExecRes as never)).not.toBe(true);
+    expect(getText(largeExecRes as never)).toContain("LARGE_SSH_EXEC_E2E_OK");
+    expect(getText(largeExecRes as never)).not.toContain("--- STDERR");
 
     // Disconnect the SSH pool connection completely!
     await mcpClient.callTool({
@@ -1272,7 +1299,7 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     expect(statusRes.isError).not.toBe(true);
     const st = JSON.parse(getText(statusRes as never));
     expect(st.running).toBe(true);
-    expect(st.output).toContain("BG_STARTED");
+    expect(st.output).toContain("BG_STARTED_LARGE");
 
     // Kill and clean up remote process tree
     const killRes = await mcpClient.callTool({
@@ -1283,6 +1310,39 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     const killed = JSON.parse(getText(killRes as never));
     expect(killed.delivered || killed.alreadyExited).toBe(true);
     expect(killed.cleanedUp).toBe(true);
+
+    // Also verify fast-exiting background job persists non-zero exitCode (exit 17) and clean UTF-8 output without NUL bytes
+    const exitBgRes = await mcpClient.callTool({
+      name: "ssh_bg_start",
+      arguments: {
+        target: "main-box",
+        cwd: remoteSandbox,
+        label: "bg-exit-code",
+        command: `${echoCmd("BG_UTF8_奇安信_EXIT_17")}; exit 17`,
+        ...(IS_WIN ? { shell: "powershell" } : {}),
+      },
+    });
+    expect(exitBgRes.isError, getText(exitBgRes as never)).not.toBe(true);
+    const exitJob = JSON.parse(getText(exitBgRes as never));
+    let exitSt: { running: boolean; exitCode: number | null; output: string } | undefined;
+    for (let poll = 0; poll < 25; poll++) {
+      await new Promise((r) => setTimeout(r, 200));
+      const pollRes = await mcpClient.callTool({
+        name: "ssh_bg_status",
+        arguments: { job_id: exitJob.jobId },
+      });
+      expect(pollRes.isError, getText(pollRes as never)).not.toBe(true);
+      exitSt = JSON.parse(getText(pollRes as never));
+      if (!exitSt!.running) break;
+    }
+    expect(exitSt?.running).toBe(false);
+    expect(exitSt?.exitCode).toBe(17);
+    expect(exitSt?.output.includes("\0")).toBe(false);
+    expect(exitSt?.output).toContain("BG_UTF8_奇安信_EXIT_17");
+    await mcpClient.callTool({
+      name: "ssh_bg_kill",
+      arguments: { job_id: exitJob.jobId, cleanup: true },
+    });
 
     // Verify ssh_bg_start, ssh_bg_status, and ssh_bg_kill all recorded target, platform, and transport in audit.jsonl
     await mcpCtx.audit.flush();
