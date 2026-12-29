@@ -1,8 +1,9 @@
 import { EventEmitter } from "node:events";
-import type { Client as RawSsh2Client } from "ssh2";
+import type { Client as RawSsh2Client, ClientChannel } from "ssh2";
 import { describe, expect, it, vi } from "vitest";
 import type { ResolvedSsh2Connection } from "../src/config/ssh-config.js";
 import { createSshTransport } from "../src/transport/factory.js";
+import { Ssh2Client } from "../src/transport/ssh2-client.js";
 import {
   Ssh2CompatibilityError,
   Ssh2ConnectionError,
@@ -274,5 +275,118 @@ describe("ssh2 direct-connection fallback policy", () => {
       expect(createOpenSsh).not.toHaveBeenCalled();
       await transport.dispose();
     }
+  });
+
+  it("isolates channel forceTermination without destroying sibling channels and allows controlPriority cleanup when maxChannels is saturated", async () => {
+    class FakeChannel extends EventEmitter {
+      stderr = new EventEmitter();
+      closed = false;
+      destroyed = false;
+      signals: string[] = [];
+      end(): this {
+        return this;
+      }
+      signal(sig: string): void {
+        this.signals.push(sig);
+      }
+      close(): void {
+        this.closed = true;
+      }
+      destroy(): void {
+        this.destroyed = true;
+      }
+    }
+
+    const channelsByCmd = new Map<string, FakeChannel>();
+    let rawClient!: FakeRawSsh2Client & {
+      exec: (cmd: string, cb: (err: Error | undefined, ch: ClientChannel) => void) => void;
+    };
+
+    const ssh2Client = new Ssh2Client(
+      { target: "win-box" },
+      {
+        maxChannels: 2,
+        terminationGraceMs: 60,
+        resolveConnection: async () => makeResolved(),
+        createClient: () => {
+          const inst = new FakeRawSsh2Client((c) => {
+            queueMicrotask(() => {
+              c.emit("handshake");
+              c.emit("ready");
+            });
+          }) as FakeRawSsh2Client & {
+            exec: (cmd: string, cb: (err: Error | undefined, ch: ClientChannel) => void) => void;
+          };
+          inst.exec = (cmd, cb) => {
+            const ch = new FakeChannel();
+            channelsByCmd.set(cmd, ch);
+            queueMicrotask(() => {
+              cb(undefined, ch as unknown as ClientChannel);
+              if (cmd === "KILL_TREE") {
+                ch.emit("exit", 0);
+                ch.emit("close");
+              } else if (cmd === "SIBLING_WORK") {
+                setTimeout(() => {
+                  if (!inst.destroyed) {
+                    ch.emit("data", Buffer.from("SIBLING_OK\n", "utf8"));
+                    ch.emit("exit", 0);
+                    ch.emit("close");
+                  }
+                }, 150);
+              }
+              // "HUNG_WIN_CMD" intentionally ignores signal('TERM') and never emits 'close' (simulates Win32-OpenSSH)
+            });
+          };
+          rawClient = inst;
+          return inst as unknown as RawSsh2Client;
+        },
+      },
+    );
+
+    const ac = new AbortController();
+    // Saturate both normal channel slots (maxChannels: 2)
+    const hungPromise = ssh2Client.run("HUNG_WIN_CMD", { signal: ac.signal });
+    const siblingPromise = ssh2Client.run("SIBLING_WORK");
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(channelsByCmd.size).toBe(2);
+
+    // While all 2 normal slots are busy, a controlPriority cleanup command must still run immediately!
+    const killRes = await ssh2Client.run("KILL_TREE", { controlPriority: true, timeoutSeconds: 2 });
+    expect(killRes.exitCode).toBe(0);
+
+    // Abort HUNG_WIN_CMD -> triggers 60ms terminationGraceMs -> forceTermination()
+    ac.abort();
+    await expect(hungPromise).rejects.toThrow("aborted");
+
+    // Underlying multiplexed connection MUST stay alive and SIBLING_WORK MUST succeed!
+    expect(rawClient.destroyed).toBe(false);
+    const hungChan = channelsByCmd.get("HUNG_WIN_CMD")!;
+    expect(hungChan.signals).toEqual(["TERM", "KILL"]);
+    expect(hungChan.closed).toBe(true);
+
+    const siblingRes = await siblingPromise;
+    expect(siblingRes.exitCode).toBe(0);
+    expect(siblingRes.stdout.toString("utf8").trim()).toBe("SIBLING_OK");
+
+    // Also verify: if a channel open fails (e.g. MaxSessions) while a sibling channel is active,
+    // Ssh2Client does NOT invalidate the shared connection!
+    const origExec = rawClient.exec;
+    const activeLong = ssh2Client.run("LONG_ACTIVE");
+    await new Promise((r) => setTimeout(r, 20));
+    rawClient.exec = (_cmd, cb) => {
+      queueMicrotask(() => cb(new Error("Channel open failure: Administratively prohibited"), undefined as unknown as ClientChannel));
+    };
+    await expect(ssh2Client.run("REJECTED_OPEN")).rejects.toThrow(/Channel open failure/);
+    expect(rawClient.destroyed).toBe(false);
+    rawClient.exec = origExec;
+    const longChan = channelsByCmd.get("LONG_ACTIVE")!;
+    longChan.emit("data", Buffer.from("STILL_ALIVE\n", "utf8"));
+    longChan.emit("exit", 0);
+    longChan.emit("close");
+    const activeLongRes = await activeLong;
+    expect(activeLongRes.stdout.toString("utf8").trim()).toBe("STILL_ALIVE");
+
+    await ssh2Client.dispose();
   });
 });

@@ -119,6 +119,7 @@ export class Ssh2Client implements SshRemoteClient {
   private readonly resolveConnection: typeof resolveSsh2Connection;
   private readonly resolverOptions: Ssh2ConfigResolverOptions;
   private readonly maxChannels: number;
+  private readonly maxControlChannels = 2;
   private readonly terminationGraceMs: number;
 
   private readonly channels = new Set<ClientChannel>();
@@ -128,11 +129,13 @@ export class Ssh2Client implements SshRemoteClient {
   private readonly connectionClients = new Set<RawSsh2Client>();
   private readonly connectingClients = new Set<RawSsh2Client>();
   private readonly channelWaiters: ChannelWaiter[] = [];
+  private readonly controlChannelWaiters: ChannelWaiter[] = [];
   private readonly disconnectListeners = new Set<SshDisconnectListener>();
 
   private connection?: RawSsh2Client;
   private connectPromise?: Promise<RawSsh2Client>;
   private activeChannels = 0;
+  private activeControlChannels = 0;
   private warningList: string[] = [];
   private transientWarnings: string[] = [];
   private preFlightRetrying = false;
@@ -148,7 +151,9 @@ export class Ssh2Client implements SshRemoteClient {
     this.createClient = dependencies.createClient ?? (() => new Client());
     this.resolveConnection = dependencies.resolveConnection ?? resolveSsh2Connection;
     this.resolverOptions = dependencies.resolverOptions ?? {};
-    this.maxChannels = dependencies.maxChannels ?? 8;
+    // Default 6 user channels + 2 control channels = 8 <= OpenSSH default MaxSessions (10),
+    // leaving 2 wire sessions of headroom while force-closed channels drain CHANNEL_CLOSE.
+    this.maxChannels = dependencies.maxChannels ?? 6;
     this.terminationGraceMs = dependencies.terminationGraceMs ?? 1_500;
     if (!Number.isInteger(this.maxChannels) || this.maxChannels < 1 || this.maxChannels > 64) {
       throw new Error("ssh2 maxChannels must be an integer from 1 to 64");
@@ -214,7 +219,7 @@ export class Ssh2Client implements SshRemoteClient {
     }
   }
 
-  private invalidateConnection(source?: RawSsh2Client): void {
+  private invalidateConnection(source?: RawSsh2Client, destroySource = true): void {
     if (source && !this.connectionClients.has(source)) return;
     this.connection = undefined;
     const clients = [...this.connectionClients, ...this.connectingClients];
@@ -239,7 +244,7 @@ export class Ssh2Client implements SshRemoteClient {
     }
     this.socksSockets.clear();
     for (const client of clients) {
-      if (client === source) continue;
+      if (client === source && !destroySource) continue;
       try {
         client.destroy();
       } catch {}
@@ -253,6 +258,7 @@ export class Ssh2Client implements SshRemoteClient {
   ): Promise<RawSsh2Client> {
     if (this.disposed) return Promise.reject(new Error("SSH client is closed"));
     const client = this.createClient();
+    client.setMaxListeners?.(Math.max(32, this.maxChannels + this.maxControlChannels + 8));
     this.connectingClients.add(client);
     return new Promise<RawSsh2Client>((resolvePromise, reject) => {
       let ready = false;
@@ -329,7 +335,7 @@ export class Ssh2Client implements SshRemoteClient {
       const onClose = () => {
         this.connectingClients.delete(client);
         const established = this.connectionClients.has(client);
-        if (established) this.invalidateConnection(client);
+        if (established) this.invalidateConnection(client, false);
         if (!ready) {
           rejectSetup(new Error("connection closed before authentication completed"));
         } else if (
@@ -564,9 +570,27 @@ export class Ssh2Client implements SshRemoteClient {
     return pending;
   }
 
-  private acquireChannel(signal?: AbortSignal): Promise<() => void> {
+  private acquireChannel(signal?: AbortSignal, controlPriority = false): Promise<() => void> {
     if (this.disposed) return Promise.reject(new Error("SSH client is closed"));
     if (signal?.aborted) return Promise.reject(new Error("aborted"));
+    if (controlPriority) {
+      if (this.activeControlChannels < this.maxControlChannels) {
+        this.activeControlChannels++;
+        return Promise.resolve(this.makeControlRelease());
+      }
+      return new Promise((resolvePromise, reject) => {
+        const waiter: ChannelWaiter = { resolve: resolvePromise, reject, signal };
+        if (signal) {
+          waiter.onAbort = () => {
+            const index = this.controlChannelWaiters.indexOf(waiter);
+            if (index >= 0) this.controlChannelWaiters.splice(index, 1);
+            reject(new Error("aborted"));
+          };
+          signal.addEventListener("abort", waiter.onAbort, { once: true });
+        }
+        this.controlChannelWaiters.push(waiter);
+      });
+    }
     if (this.activeChannels < this.maxChannels) {
       this.activeChannels++;
       return Promise.resolve(this.makeRelease());
@@ -583,6 +607,25 @@ export class Ssh2Client implements SshRemoteClient {
       }
       this.channelWaiters.push(waiter);
     });
+  }
+
+  private makeControlRelease(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      while (this.controlChannelWaiters.length > 0) {
+        const waiter = this.controlChannelWaiters.shift()!;
+        if (waiter.onAbort) waiter.signal?.removeEventListener("abort", waiter.onAbort);
+        if (waiter.signal?.aborted) {
+          waiter.reject(new Error("aborted"));
+          continue;
+        }
+        waiter.resolve(this.makeControlRelease());
+        return;
+      }
+      this.activeControlChannels--;
+    };
   }
 
   private makeRelease(): () => void {
@@ -706,7 +749,7 @@ export class Ssh2Client implements SshRemoteClient {
           settled = true;
           connection.removeListener("close", onClose);
           signal?.removeEventListener("abort", onAbort);
-          if (allowStaleRetry && hadExistingConnection) {
+          if (allowStaleRetry && hadExistingConnection && this.channels.size === 0) {
             this.invalidateConnection(connection);
             finishPreFlight();
             reject(new PreFlightStaleConnectionError("SFTP session startup timed out after 20s"));
@@ -737,6 +780,7 @@ export class Ssh2Client implements SshRemoteClient {
               const isPreFlightStaleErr =
                 allowStaleRetry
                 && hadExistingConnection
+                && this.channels.size === 0
                 && !/unable to start subsystem|received exit code|unexpected sftp session termination|received signal/i.test(
                   errMsg,
                 )
@@ -769,7 +813,7 @@ export class Ssh2Client implements SshRemoteClient {
           signal?.removeEventListener("abort", onAbort);
           settled = true;
           const msg = errorText(err);
-          if (allowStaleRetry && hadExistingConnection && /not connected|closed/i.test(msg)) {
+          if (allowStaleRetry && hadExistingConnection && this.channels.size === 0 && /not connected|closed/i.test(msg)) {
             this.invalidateConnection(connection);
             finishPreFlight();
             reject(new PreFlightStaleConnectionError(msg, { cause: err }));
@@ -844,6 +888,7 @@ export class Ssh2Client implements SshRemoteClient {
       : undefined;
     const maxOutputBytes = options.maxOutputBytes;
 
+    const useControlSlot = options.controlPriority === true;
     let release: () => void;
     if (options.timeoutSeconds !== undefined) {
       const queueAc = new AbortController();
@@ -856,7 +901,7 @@ export class Ssh2Client implements SshRemoteClient {
       }, options.timeoutSeconds * 1_000);
       queueTimer.unref?.();
       try {
-        release = await this.acquireChannel(queueAc.signal);
+        release = await this.acquireChannel(queueAc.signal, useControlSlot);
       } catch (error) {
         if (queueTimedOut && !options.signal?.aborted) {
           throw new Error(`timeout:${options.timeoutSeconds}`);
@@ -867,7 +912,7 @@ export class Ssh2Client implements SshRemoteClient {
         options.signal?.removeEventListener("abort", onOuterAbort);
       }
     } else {
-      release = await this.acquireChannel(options.signal);
+      release = await this.acquireChannel(options.signal, useControlSlot);
     }
     const hadExistingConnection = this.connection !== undefined;
     let connection: RawSsh2Client;
@@ -905,6 +950,8 @@ export class Ssh2Client implements SshRemoteClient {
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       let forceCloseHandle: ReturnType<typeof setTimeout> | undefined;
       let completionHandle: ReturnType<typeof setTimeout> | undefined;
+      let channelOpenHandle: ReturnType<typeof setTimeout> | undefined;
+      let channelOpenStartedAt = 0;
       let timedOut = false;
       let settled = false;
       let terminationRequested = false;
@@ -913,7 +960,7 @@ export class Ssh2Client implements SshRemoteClient {
       let completionExitCode: number | null = null;
 
       const emitStdout = (data: Buffer): void => {
-        if (data.length === 0) return;
+        if (settled || data.length === 0) return;
         if (options.captureOutput !== false) {
           if (maxOutputBytes !== undefined) {
             const remaining = maxOutputBytes - stdoutBytes;
@@ -934,7 +981,7 @@ export class Ssh2Client implements SshRemoteClient {
       };
 
       const emitStderr = (data: Buffer): void => {
-        if (data.length === 0) return;
+        if (settled || data.length === 0) return;
         if (options.captureOutput !== false) {
           if (maxOutputBytes !== undefined) {
             const remaining = maxOutputBytes - stderrBytes;
@@ -977,6 +1024,7 @@ export class Ssh2Client implements SshRemoteClient {
         if (timeoutHandle) clearTimeout(timeoutHandle);
         if (forceCloseHandle) clearTimeout(forceCloseHandle);
         if (completionHandle) clearTimeout(completionHandle);
+        if (channelOpenHandle) clearTimeout(channelOpenHandle);
         options.signal?.removeEventListener("abort", onAbort);
         connection.removeListener("close", onConnectionClose);
         if (stream) this.channels.delete(stream);
@@ -1042,6 +1090,7 @@ export class Ssh2Client implements SshRemoteClient {
 
       const forceTermination = () => {
         if (settled) return;
+        const hadOpenChannel = stream !== undefined;
         try {
           stream?.signal("KILL");
         } catch {}
@@ -1052,10 +1101,18 @@ export class Ssh2Client implements SshRemoteClient {
           stream?.destroy();
         } catch {}
         finishReject(cancellationError());
-        try {
-          connection.destroy();
-        } catch {}
-        this.invalidateConnection(connection);
+        // Never tear down a healthy multiplexed SSH connection when closing an already-opened
+        // channel (e.g. Win32-OpenSSH ignores SSH channel signals, so destroying `connection`
+        // would kill sibling in-flight commands with TRANSPORT_LOST_IN_FLIGHT). However, if
+        // `SSH_MSG_CHANNEL_OPEN` / `exec` was sent >=1s ago and received zero wire reply at all
+        // (`!hadOpenChannel`), the socket itself is blackholed/wedged and must be evicted.
+        const channelOpenUnresponsive =
+          !hadOpenChannel
+          && (this.channels.size === 0
+            || (channelOpenStartedAt > 0 && Date.now() - channelOpenStartedAt >= 1_000));
+        if (channelOpenUnresponsive) {
+          this.invalidateConnection(connection);
+        }
       };
 
       const applyTermination = () => {
@@ -1111,12 +1168,36 @@ export class Ssh2Client implements SshRemoteClient {
       options.signal?.addEventListener("abort", onAbort, { once: true });
 
       try {
+        options.onDispatched?.();
+        channelOpenStartedAt = Date.now();
+        channelOpenHandle = setTimeout(() => {
+          if (settled || stream !== undefined) return;
+          if (allowStaleRetry && hadExistingConnection && this.channels.size === 0) {
+            this.preFlightRetrying = true;
+            this.invalidateConnection(connection);
+            finishReject(
+              new PreFlightStaleConnectionError("SSH command channel open timed out after 20s"),
+            );
+            return;
+          }
+          this.invalidateConnection(connection);
+          finishReject(new Ssh2ConnectionError("SSH command channel open timed out after 20s"));
+        }, 20_000);
+        channelOpenHandle.unref?.();
+
         connection.exec(command, (error, channel) => {
+          if (channelOpenHandle) {
+            clearTimeout(channelOpenHandle);
+            channelOpenHandle = undefined;
+          }
           finishPreFlight();
           if (error) {
+            // Never invalidate a connection carrying active sibling channels; a single channel-open
+            // rejection when other channels are alive is a session-limit rejection, not a dead socket.
             if (
               allowStaleRetry
               && hadExistingConnection
+              && this.channels.size === 0
               && !terminationRequested
               && !options.signal?.aborted
               && !timedOut
@@ -1174,6 +1255,7 @@ export class Ssh2Client implements SshRemoteClient {
         if (
           allowStaleRetry
           && hadExistingConnection
+          && this.channels.size === 0
           && !terminationRequested
           && !options.signal?.aborted
           && !timedOut
@@ -1207,6 +1289,10 @@ export class Ssh2Client implements SshRemoteClient {
     this.disposed = true;
     this.disconnectListeners.clear();
     for (const waiter of this.channelWaiters.splice(0)) {
+      if (waiter.onAbort) waiter.signal?.removeEventListener("abort", waiter.onAbort);
+      waiter.reject(new Error("SSH client is closed"));
+    }
+    for (const waiter of this.controlChannelWaiters.splice(0)) {
       if (waiter.onAbort) waiter.signal?.removeEventListener("abort", waiter.onAbort);
       waiter.reject(new Error("SSH client is closed"));
     }

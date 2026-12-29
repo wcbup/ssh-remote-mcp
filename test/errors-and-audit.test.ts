@@ -6,6 +6,7 @@ import {
   buildPowerShellExecution,
   buildPowerShellInvocation,
   MAX_ENCODED_POWERSHELL_CHARS,
+  powerShellTextExpression,
 } from "../src/adapters/windows.js";
 import { AuditLogger } from "../src/audit/logger.js";
 import {
@@ -80,6 +81,25 @@ describe("error classification and formatting", () => {
     expect(
       classifyError(
         new Error(
+          "Missing staged PowerShell control script [ssh-mcp-ps-deadbeef0102030456789abc.gz]",
+        ),
+      ),
+    ).toBe("REMOTE_ERROR");
+    expect(
+      classifyError(
+        new Error(
+          'Failed to load staged PowerShell control script [ssh-mcp-ps-deadbeef0102030456789abc.gz]: Exception calling "Open" with "4" argument(s): "The process cannot access the file"',
+        ),
+      ),
+    ).toBe("REMOTE_ERROR");
+    expect(
+      classifyError(
+        new Error("Oversized PowerShell script exceeds non-SFTP staging limit (300 chunks > 256)"),
+      ),
+    ).toBe("REMOTE_ERROR");
+    expect(
+      classifyError(
+        new Error(
           "Incomplete stdin payload for Unix control script [deadbeef01020304]: expected 22400 bytes, received 96",
         ),
       ),
@@ -139,15 +159,34 @@ describe("error classification and formatting", () => {
     ).toBe("MCP_INTERNAL_ERROR");
   });
 
-  it("keeps short PowerShell scripts inline and switches oversized scripts to O(1) stdin bootstrap", () => {
+  it("keeps medium PowerShell scripts inline and stages oversized scripts with zero stdin", () => {
     const shortPlan = buildPowerShellExecution("powershell", "Write-Output 'short'");
     expect(shortPlan.input).toBeUndefined();
-    expect(shortPlan.stdinBootstrapToken).toBeUndefined();
+    expect(shortPlan.stagedFileName).toBeUndefined();
+    expect(shortPlan.stageCommands).toBeUndefined();
     expect(shortPlan.command).toContain("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ");
 
-    // Construct an incompressible >10KB script that overflows inline buildPowerShellInvocation (>7500 encoded chars)
+    // Verify powerShellTextExpression preserves compressibility for ordinary scripts and falls back on unsafe control chars
+    expect(powerShellTextExpression("Write-Output 'it''s‘ok’'")).toBe(
+      "'Write-Output ''it''''s‘‘ok’’'''",
+    );
+    expect(powerShellTextExpression("has\0nul")).toContain("FromBase64String");
+    expect(powerShellTextExpression("lone\rcr")).toContain("FromBase64String");
+
+    // Medium ~3KB PowerShell script now stays 1-RTT pure inline (no staging, no stdin)
+    const mediumScript = Array.from(
+      { length: 85 },
+      (_, i) => `Write-Output "diag_line_${i}_status_ok"`,
+    ).join("\n");
+    expect(mediumScript.length).toBeGreaterThan(2_800);
+    const mediumPlan = buildPowerShellExecution("powershell", mediumScript);
+    expect(mediumPlan.input).toBeUndefined();
+    expect(mediumPlan.stagedFileName).toBeUndefined();
+    expect(mediumPlan.command.length).toBeLessThan(MAX_ENCODED_POWERSHELL_CHARS);
+
+    // Construct an incompressible >12KB script that overflows inline buildPowerShellInvocation (>7500 encoded chars)
     const diverseTokens = Array.from(
-      { length: 400 },
+      { length: 450 },
       (_, i) => `$var_${i} = '奇安信_深信服_${(i * 7919).toString(36)}_${(i * 104729).toString(16)}'`,
     ).join("\n");
     expect(() => buildPowerShellInvocation("powershell", diverseTokens)).toThrow(
@@ -156,18 +195,22 @@ describe("error classification and formatting", () => {
 
     const overflowPlan = buildPowerShellExecution("pwsh", diverseTokens);
     expect(overflowPlan.command).toMatch(/^pwsh\.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand /);
-    expect(overflowPlan.command.length).toBeLessThan(1_800);
+    expect(overflowPlan.command.length).toBeLessThan(4_000);
     expect(overflowPlan.command.length).toBeLessThan(MAX_ENCODED_POWERSHELL_CHARS);
-    expect(overflowPlan.stdinBootstrapToken).toMatch(/^[a-f0-9]{16}$/);
-    expect(Buffer.isBuffer(overflowPlan.input)).toBe(true);
-    expect((overflowPlan.input as Buffer).toString("utf8")).toBe(diverseTokens);
+    // CRITICAL: Oversized scripts must NOT use `input` (stdin) so Win32-OpenSSH non-PTY stdin pipes never deadlock
+    expect(overflowPlan.input).toBeUndefined();
+    expect(overflowPlan.stagedFileName).toMatch(/^ssh-mcp-ps-[a-f0-9]{24}\.gz$/);
+    expect(Buffer.isBuffer(overflowPlan.stagedGzipBytes)).toBe(true);
+    expect((overflowPlan.stageCommands?.length ?? 0)).toBeGreaterThan(0);
+    for (const stageCmd of overflowPlan.stageCommands ?? []) {
+      expect(stageCmd.length).toBeLessThan(MAX_ENCODED_POWERSHELL_CHARS);
+    }
 
-    // Chained existingInput is preserved immediately after exact-length script bytes
+    // Explicit caller `existingInput` is passed through unprefixed on the main channel
     const trailingPayload = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0xff]);
-    const chainedPlan = buildPowerShellExecution("powershell", diverseTokens, trailingPayload);
-    const expectedScriptBytes = Buffer.from(diverseTokens, "utf8");
-    expect(Buffer.isBuffer(chainedPlan.input)).toBe(true);
-    expect(chainedPlan.input).toEqual(Buffer.concat([expectedScriptBytes, trailingPayload]));
+    const withInputPlan = buildPowerShellExecution("powershell", diverseTokens, trailingPayload);
+    expect(Buffer.isBuffer(withInputPlan.input)).toBe(true);
+    expect(withInputPlan.input).toEqual(trailingPayload);
   });
 
   it("includes inline bug-reporting guidance only for MCP_INTERNAL_ERROR", () => {

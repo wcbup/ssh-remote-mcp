@@ -1,12 +1,23 @@
 import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { win32 } from "node:path";
+import ssh2, { type SFTPWrapper } from "ssh2";
 import { isFullyQualifiedWindowsPath } from "../config/target.js";
-import type {
-  SshExecutor,
-  SshRunCompletion,
-  SshRunOptions,
-  SshRunResult,
+import {
+  runSftpRpc,
+  sftpIsOpen,
+  sftpUnlinkQuiet,
+  toSftpPath,
+} from "../ops/transfer.js";
+import {
+  InFlightTransportError,
+  SftpUnavailableError,
+  Ssh2ConnectionError,
+  type SshExecutor,
+  type SshRemoteClient,
+  type SshRunCompletion,
+  type SshRunOptions,
+  type SshRunResult,
 } from "../transport/types.js";
 import type {
   RemoteAdapter,
@@ -28,11 +39,23 @@ const WINDOWS_SHELL_COMPLETION_PREFIX = "SSH_MCP_WIN_DONE";
 const MAX_TRUNCATION_RETRY_ATTEMPTS = 3;
 const GZIP_POWERSHELL_THRESHOLD_CHARS = 6_000;
 export const MAX_ENCODED_POWERSHELL_CHARS = 7_500;
+const STAGE_CHUNK_BASE64_CHARS = 1_900;
+const MAX_FALLBACK_STAGE_CHUNKS = 256;
+const SFTP_STAGE_CHUNK_BYTES = 65_536;
+const SFTP_STAGE_RPC_TIMEOUT_MS = 15_000;
+const { OPEN_MODE } = ssh2.utils.sftp;
 
 export interface PowerShellExecutionPlan {
   command: string;
   input?: string | Buffer;
-  stdinBootstrapToken?: string;
+  /** Zero-stdin inline `-EncodedCommand` chunks used to stage oversized scripts when SFTP is unavailable. */
+  stageCommands?: string[];
+  /** Ephemeral file name under `%TEMP%` when the control script is staged out-of-band. */
+  stagedFileName?: string;
+  /** Gzip-compressed UTF-8 control script bytes written to `stagedFileName`. */
+  stagedGzipBytes?: Buffer;
+  /** Zero-stdin inline `-EncodedCommand` to unlink `stagedFileName` on aborted staging. */
+  cleanupCommand?: string;
 }
 
 class TruncatedControlOutputError extends Error {
@@ -71,15 +94,15 @@ function tryEncodeInlinePowerShell(script: string): string | undefined {
       ? encodePowerShell(script)
       : undefined;
   if (encoded === undefined || encoded.length > GZIP_POWERSHELL_THRESHOLD_CHARS) {
-    const compressed = gzipSync(Buffer.from(script, "utf8")).toString("base64");
+    const compressed = gzipSync(Buffer.from(script, "utf8"), { level: 9 }).toString("base64");
     const loader = [
       "$ProgressPreference='SilentlyContinue'",
-      `$__data=[Convert]::FromBase64String('${compressed}')`,
-      "$__in=New-Object IO.MemoryStream(,$__data)",
-      "$__gzip=New-Object IO.Compression.GzipStream($__in,[IO.Compression.CompressionMode]::Decompress)",
-      "$__reader=New-Object IO.StreamReader($__gzip,[Text.Encoding]::UTF8)",
-      "try{$__src=$__reader.ReadToEnd()}finally{$__reader.Dispose();$__gzip.Dispose();$__in.Dispose()}",
-      "Remove-Variable __data,__in,__gzip,__reader -ErrorAction SilentlyContinue",
+      `$__d=[Convert]::FromBase64String('${compressed}')`,
+      "$__m=New-Object IO.MemoryStream(,$__d)",
+      "$__g=New-Object IO.Compression.GzipStream($__m,[IO.Compression.CompressionMode]::Decompress)",
+      "$__r=New-Object IO.StreamReader($__g,[Text.Encoding]::UTF8)",
+      "try{$__src=$__r.ReadToEnd()}finally{$__r.Dispose();$__g.Dispose();$__m.Dispose()}",
+      "Remove-Variable __d,__m,__g,__r -ErrorAction SilentlyContinue",
       "&([ScriptBlock]::Create(($__src,(Remove-Variable __src -ErrorAction SilentlyContinue))[0]))",
     ].join(";");
     encoded = encodePowerShell(loader);
@@ -112,17 +135,57 @@ export function buildPowerShellExecution(
     };
   }
 
-  const scriptBytes = Buffer.from(script, "utf8");
-  const bootToken = randomBytes(8).toString("hex");
+  // Oversized scripts MUST NOT bootstrap via non-PTY `exec` stdin (`[Console]::OpenStandardInput()`):
+  // Win32-OpenSSH (v9.5 / v10.4) `sshd-session.exe` has an overlapped stdin-pipe deadlock under
+  // multi-channel concurrency or >16 KiB payloads that wedges both PowerShell and the SSH session.
+  // Instead, compress once and stage out-of-band to %TEMP% via SFTP (1 RTT) or zero-stdin inline
+  // chunks, then self-delete the staged file immediately before executing line 1 of the script.
+  const stagedGzipBytes = gzipSync(Buffer.from(script, "utf8"), { level: 9 });
+  const stageToken = randomBytes(12).toString("hex");
+  const stagedFileName = `ssh-mcp-ps-${stageToken}.gz`;
+  const gzipBase64 = stagedGzipBytes.toString("base64");
+
+  const stageCommands: string[] = [];
+  for (let offset = 0; offset < gzipBase64.length; offset += STAGE_CHUNK_BASE64_CHARS) {
+    const slice = gzipBase64.slice(offset, offset + STAGE_CHUNK_BASE64_CHARS);
+    const chunkScript =
+      offset === 0
+        ? [
+            "$ProgressPreference='SilentlyContinue'",
+            "$ErrorActionPreference='Stop'",
+            `$__p=Join-Path ([IO.Path]::GetTempPath()) '${stagedFileName}'`,
+            `$__b=[Convert]::FromBase64String('${slice}')`,
+            "[IO.File]::WriteAllBytes($__p,$__b)",
+          ].join(";")
+        : [
+            "$ProgressPreference='SilentlyContinue'",
+            "$ErrorActionPreference='Stop'",
+            `$__p=Join-Path ([IO.Path]::GetTempPath()) '${stagedFileName}'`,
+            `$__b=[Convert]::FromBase64String('${slice}')`,
+            "for($__a=0;$__a -lt 4;$__a++){try{$__fs=[IO.File]::Open($__p,[IO.FileMode]::Append,[IO.FileAccess]::Write,[IO.FileShare]::Read);break}catch{if($__a -eq 3){throw};Start-Sleep -Milliseconds 30}}",
+            "try{$__fs.Write($__b,0,$__b.Length)}finally{$__fs.Dispose()}",
+          ].join(";");
+    const encodedChunk = encodePowerShell(chunkScript);
+    if (encodedChunk.length > MAX_ENCODED_POWERSHELL_CHARS) {
+      throw new Error("PowerShell staging chunk exceeds Windows command-line limit");
+    }
+    stageCommands.push(`${exe} -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encodedChunk}`);
+  }
+
+  const cleanupScript = [
+    "$ProgressPreference='SilentlyContinue'",
+    `$__p=Join-Path ([IO.Path]::GetTempPath()) '${stagedFileName}'`,
+    "Remove-Item -LiteralPath $__p -Force -ErrorAction SilentlyContinue",
+  ].join(";");
+  const cleanupCommand = `${exe} -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(cleanupScript)}`;
+
   const loader = [
     "$ProgressPreference='SilentlyContinue'",
     "$ErrorActionPreference='Stop'",
-    "$__s=[Console]::OpenStandardInput()",
-    `$__b=New-Object byte[] ${scriptBytes.length}`,
-    "$__o=0",
-    `while($__o -lt ${scriptBytes.length}){$__n=$__s.Read($__b,$__o,${scriptBytes.length}-$__o);if($__n -le 0){[Console]::Error.WriteLine("Incomplete stdin payload for PowerShell control script [${bootToken}]: expected ${scriptBytes.length} bytes, received $__o");[Console]::Error.Flush();Start-Sleep -Milliseconds 50;exit 74};$__o+=$__n}`,
-    "$__src=[Text.Encoding]::UTF8.GetString($__b)",
-    "Remove-Variable __s,__b,__o,__n -ErrorAction SilentlyContinue",
+    `$__p=Join-Path ([IO.Path]::GetTempPath()) '${stagedFileName}'`,
+    `if(-not [IO.File]::Exists($__p)){[Console]::Error.WriteLine('Missing staged PowerShell control script [${stagedFileName}]');[Console]::Error.Flush();Start-Sleep -Milliseconds 50;exit 74}`,
+    `try{$__fs=$null;for($__a=0;$__a -lt 4;$__a++){try{$__fs=[IO.File]::Open($__p,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]'ReadWrite,Delete');break}catch{if($__a -eq 3){throw};Start-Sleep -Milliseconds 30}};try{$__g=New-Object IO.Compression.GzipStream($__fs,[IO.Compression.CompressionMode]::Decompress);$__r=New-Object IO.StreamReader($__g,[Text.Encoding]::UTF8);try{$__src=$__r.ReadToEnd()}finally{$__r.Dispose();$__g.Dispose()}}finally{if($null -ne $__fs){$__fs.Dispose()}}}catch{[Console]::Error.WriteLine("Failed to load staged PowerShell control script [${stagedFileName}]: $($_.Exception.Message)");[Console]::Error.Flush();Start-Sleep -Milliseconds 50;exit 74}finally{Remove-Item -LiteralPath $__p -Force -ErrorAction SilentlyContinue}`,
+    "Remove-Variable __p,__fs,__a,__g,__r -ErrorAction SilentlyContinue",
     "&([ScriptBlock]::Create(($__src,(Remove-Variable __src -ErrorAction SilentlyContinue))[0]))",
   ].join(";");
   const encodedLoader = encodePowerShell(loader);
@@ -130,27 +193,373 @@ export function buildPowerShellExecution(
     throw new Error("PowerShell control script exceeds Windows command-line limit");
   }
 
-  const existingBuffer =
-    existingInput === undefined
-      ? undefined
-      : Buffer.isBuffer(existingInput)
-        ? existingInput
-        : Buffer.from(existingInput, "utf8");
-  const combinedInput =
-    existingBuffer && existingBuffer.length > 0
-      ? Buffer.concat([scriptBytes, existingBuffer])
-      : scriptBytes;
-
   return {
     command: `${exe} -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encodedLoader}`,
-    input: combinedInput,
-    stdinBootstrapToken: bootToken,
+    ...(existingInput !== undefined ? { input: existingInput } : {}),
+    stageCommands,
+    stagedFileName,
+    stagedGzipBytes,
+    cleanupCommand,
   };
 }
 
 export function utf8BytesExpression(value: string): string {
   const encoded = Buffer.from(value, "utf8").toString("base64");
   return `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}'))`;
+}
+
+function hasUnsafeSingleQuoteLiteralChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a) continue;
+    if (code === 0x0d) {
+      // Standalone CR (not CRLF) is normalized to LF by PowerShell's script tokenizer;
+      // fall back to exact UTF-8 Base64 bytes if standalone CR is present.
+      if (value.charCodeAt(i + 1) !== 0x0a) return true;
+      continue;
+    }
+    if (code < 0x20 || code === 0x7f || code === 0x2028 || code === 0x2029) {
+      return true;
+    }
+    // Reject unpaired UTF-16 surrogates
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const low = value.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        i++;
+        continue;
+      }
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Emit a raw compressible PowerShell single-quoted string literal when `value` contains no
+ * unsafe control characters or lone CR/surrogates, preserving Gzip compressibility so ~5-8 KB
+ * scripts fit inside a single 1-RTT `-EncodedCommand`. Escapes all 5 single-quote characters
+ * recognized by PowerShell's lexer (`'`, `\u2018`..`\u201b`).
+ */
+export function powerShellTextExpression(value: string): string {
+  if (hasUnsafeSingleQuoteLiteralChars(value)) {
+    return utf8BytesExpression(value);
+  }
+  return `'${value.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&")}'`;
+}
+
+async function sftpCloseHandleQuiet(sftp: SFTPWrapper, handle: Buffer): Promise<void> {
+  if (!sftpIsOpen(sftp)) return;
+  await new Promise<void>((resolvePromise) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      sftp.removeListener("close", finish);
+      sftp.removeListener("end", finish);
+      resolvePromise();
+    };
+    const timer = setTimeout(finish, 2_000);
+    timer.unref?.();
+    sftp.once("close", finish);
+    sftp.once("end", finish);
+    try {
+      sftp.close(handle, () => finish());
+    } catch {
+      finish();
+    }
+  });
+}
+
+async function writeStagedFileViaSftp(
+  sftp: SFTPWrapper,
+  sftpPath: string,
+  content: Buffer,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<void> {
+  const { signal, timeoutMs = SFTP_STAGE_RPC_TIMEOUT_MS } = options;
+  if (signal?.aborted) throw new Error("aborted");
+
+  const handle = await runSftpRpc<Buffer>(
+    sftp,
+    "open",
+    (cb) =>
+      sftp.open(
+        sftpPath,
+        OPEN_MODE.CREAT | OPEN_MODE.TRUNC | OPEN_MODE.WRITE,
+        0o600,
+        cb,
+      ),
+    { timeoutMs, signal },
+  );
+
+  let closed = false;
+  const closeOnce = async () => {
+    if (closed) return;
+    closed = true;
+    await sftpCloseHandleQuiet(sftp, handle);
+  };
+
+  try {
+    for (let offset = 0; offset < content.length; offset += SFTP_STAGE_CHUNK_BYTES) {
+      if (signal?.aborted) throw new Error("aborted");
+      const len = Math.min(SFTP_STAGE_CHUNK_BYTES, content.length - offset);
+      await runSftpRpc<void>(
+        sftp,
+        "write",
+        (cb) => sftp.write(handle, content, offset, len, offset, (err) => cb(err)),
+        { timeoutMs, signal },
+      );
+    }
+    await closeOnce();
+  } catch (err) {
+    await closeOnce();
+    if (!signal?.aborted && sftpIsOpen(sftp)) {
+      await sftpUnlinkQuiet(sftp, sftpPath);
+    }
+    throw err;
+  }
+}
+
+export interface RunPowerShellPlanContext {
+  checked?: boolean;
+  remoteTempDir?: string;
+  sftpDisabled?: boolean;
+  onSftpUnavailable?: () => void;
+  onSftpTempPathUnusable?: () => void;
+  stageSignal?: AbortSignal;
+}
+
+export async function runPowerShellPlan(
+  executor: SshExecutor,
+  plan: PowerShellExecutionPlan,
+  runOptions: SshRunOptions = {},
+  context: RunPowerShellPlanContext = {},
+): Promise<SshRunResult> {
+  const checked = context.checked === true;
+  if (context.stageSignal?.aborted || runOptions.signal?.aborted) {
+    throw new Error("aborted");
+  }
+
+  // When a direct caller (e.g. BackgroundJobManager) passes `timeoutSeconds` without an external
+  // `stageSignal` supervisor, enforce a single total deadline across staging + final execution.
+  const totalDeadlineAt =
+    context.stageSignal === undefined && runOptions.timeoutSeconds !== undefined
+      ? Date.now() + runOptions.timeoutSeconds * 1_000
+      : undefined;
+  let deadlineAc: AbortController | undefined;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  let deadlineExpired = false;
+  const onCallerAbort = () => deadlineAc?.abort();
+
+  if (totalDeadlineAt !== undefined) {
+    deadlineAc = new AbortController();
+    const budgetMs = Math.max(1, totalDeadlineAt - Date.now());
+    deadlineTimer = setTimeout(() => {
+      deadlineExpired = true;
+      deadlineAc?.abort();
+    }, budgetMs);
+    deadlineTimer.unref?.();
+    runOptions.signal?.addEventListener("abort", onCallerAbort, { once: true });
+    if (runOptions.signal?.aborted) deadlineAc.abort();
+  }
+
+  const effectiveStageSignal = context.stageSignal ?? deadlineAc?.signal ?? runOptions.signal;
+  const remainingSeconds = (fallbackSeconds: number): number => {
+    if (totalDeadlineAt === undefined) return fallbackSeconds;
+    const remMs = totalDeadlineAt - Date.now();
+    if (remMs <= 0) {
+      deadlineExpired = true;
+      throw new Error(`timeout:${runOptions.timeoutSeconds}`);
+    }
+    return Math.max(0.25, remMs / 1_000);
+  };
+
+  const verifyStagedBootstrap = (res: SshRunResult): SshRunResult => {
+    if (plan.stagedFileName) {
+      const stderrText = res.stderr.toString("utf8");
+      for (const prefix of [
+        `Missing staged PowerShell control script [${plan.stagedFileName}]`,
+        `Failed to load staged PowerShell control script [${plan.stagedFileName}]`,
+      ]) {
+        if (stderrText.includes(prefix)) {
+          const line =
+            stderrText
+              .split(/\r?\n/)
+              .find((l) => l.includes(prefix))
+              ?.trim() ?? prefix;
+          throw new Error(line);
+        }
+      }
+    }
+    return res;
+  };
+
+  let stagedViaSftpPath: string | undefined;
+  let stagedOnRemote = false;
+  const clientMaybe = executor as Partial<SshRemoteClient>;
+
+  try {
+    if (plan.stagedFileName && plan.stagedGzipBytes) {
+      const canTrySftp =
+        !context.sftpDisabled
+        && typeof clientMaybe.withSftp === "function"
+        && Boolean(context.remoteTempDir)
+        && !context.remoteTempDir!.startsWith("\\\\");
+
+      if (canTrySftp) {
+        const targetSftpPath = toSftpPath(
+          "windows",
+          win32.join(context.remoteTempDir!, plan.stagedFileName),
+        );
+        try {
+          const rpcTimeoutMs = Math.min(
+            SFTP_STAGE_RPC_TIMEOUT_MS,
+            Math.max(1_000, Math.floor(remainingSeconds(15) * 1_000)),
+          );
+          await clientMaybe.withSftp!(
+            (sftp) =>
+              writeStagedFileViaSftp(sftp, targetSftpPath, plan.stagedGzipBytes!, {
+                signal: effectiveStageSignal,
+                timeoutMs: rpcTimeoutMs,
+              }),
+            effectiveStageSignal,
+          );
+          stagedViaSftpPath = targetSftpPath;
+          stagedOnRemote = true;
+        } catch (err) {
+          if (deadlineExpired && !runOptions.signal?.aborted) {
+            throw new Error(`timeout:${runOptions.timeoutSeconds}`);
+          }
+          if (
+            effectiveStageSignal?.aborted
+            || /^aborted$/i.test(err instanceof Error ? err.message : String(err))
+          ) {
+            throw new Error("aborted");
+          }
+          // Because staging occurs BEFORE `plan.command` is dispatched, a dropped connection here
+          // never started the user's command; surface as connection loss rather than IN_FLIGHT.
+          if (err instanceof InFlightTransportError) {
+            throw new Ssh2ConnectionError(
+              `SSH connection dropped before command execution (while staging PowerShell script): ${err.message}`,
+              { cause: err },
+            );
+          }
+          if (err instanceof SftpUnavailableError) {
+            context.onSftpUnavailable?.();
+          } else {
+            const code = (err as { code?: unknown })?.code;
+            if (code === 2 || code === 3) {
+              // NO_SUCH_FILE / PERMISSION_DENIED (e.g. chrooted SFTP root where %TEMP% is inaccessible)
+              context.onSftpTempPathUnusable?.();
+            }
+          }
+          // Fall through to zero-stdin inline `-EncodedCommand` staging chunks.
+        }
+      }
+
+      if (!stagedOnRemote) {
+        const chunks = plan.stageCommands ?? [];
+        if (chunks.length > MAX_FALLBACK_STAGE_CHUNKS) {
+          throw new Error(
+            `Oversized PowerShell script exceeds non-SFTP staging limit (${chunks.length} chunks > ${MAX_FALLBACK_STAGE_CHUNKS})`,
+          );
+        }
+        try {
+          for (let i = 0; i < chunks.length; i++) {
+            if (effectiveStageSignal?.aborted) throw new Error("aborted");
+            await executor.runChecked(chunks[i]!, {
+              timeoutSeconds: Math.min(20, remainingSeconds(20)),
+              signal: effectiveStageSignal,
+            });
+            stagedOnRemote = true;
+          }
+        } catch (stageErr) {
+          if (
+            stagedOnRemote
+            && plan.cleanupCommand
+            && !(stageErr instanceof InFlightTransportError)
+            && clientMaybe.isConnected?.() !== false
+          ) {
+            await executor
+              .run(plan.cleanupCommand, {
+                timeoutSeconds: 5,
+                captureOutput: false,
+                controlPriority: true,
+              })
+              .catch(() => undefined);
+          }
+          if (deadlineExpired && !runOptions.signal?.aborted) {
+            throw new Error(`timeout:${runOptions.timeoutSeconds}`);
+          }
+          if (stageErr instanceof InFlightTransportError) {
+            throw new Ssh2ConnectionError(
+              `SSH connection dropped before command execution (while staging PowerShell script): ${stageErr.message}`,
+              { cause: stageErr },
+            );
+          }
+          throw stageErr;
+        }
+      }
+    }
+
+    if (effectiveStageSignal?.aborted || runOptions.signal?.aborted) {
+      throw new Error("aborted");
+    }
+
+    const finalRunOptions: SshRunOptions = {
+      ...runOptions,
+      ...(totalDeadlineAt !== undefined
+        ? {
+            timeoutSeconds: remainingSeconds(runOptions.timeoutSeconds!),
+            signal: deadlineAc?.signal,
+          }
+        : {}),
+      ...(plan.input !== undefined ? { input: plan.input } : {}),
+    };
+
+    const res = checked
+      ? await executor.runChecked(plan.command, finalRunOptions)
+      : await executor.run(plan.command, finalRunOptions);
+    return verifyStagedBootstrap(res);
+  } catch (execErr) {
+    // Normally the remote loader deletes `stagedFileName` before executing line 1 of the script,
+    // even if the script later throws or is killed on timeout. Clean up best-effort in case the
+    // channel failed or aborted before PowerShell even started reading the staged file.
+    if (
+      stagedOnRemote
+      && !(execErr instanceof InFlightTransportError)
+      && clientMaybe.isConnected?.() !== false
+    ) {
+      if (stagedViaSftpPath && typeof clientMaybe.withSftp === "function") {
+        const unlinkAc = new AbortController();
+        const unlinkGuard = setTimeout(() => unlinkAc.abort(), 3_000);
+        unlinkGuard.unref?.();
+        await clientMaybe
+          .withSftp((sftp) => sftpUnlinkQuiet(sftp, stagedViaSftpPath!), unlinkAc.signal)
+          .catch(() => undefined)
+          .finally(() => clearTimeout(unlinkGuard));
+      } else if (plan.cleanupCommand) {
+        await executor
+          .run(plan.cleanupCommand, {
+            timeoutSeconds: 5,
+            captureOutput: false,
+            controlPriority: true,
+          })
+          .catch(() => undefined);
+      }
+    }
+    if (deadlineExpired && !runOptions.signal?.aborted) {
+      throw new Error(`timeout:${runOptions.timeoutSeconds}`);
+    }
+    throw execErr;
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
+    runOptions.signal?.removeEventListener("abort", onCallerAbort);
+  }
 }
 
 function decodeUtf8Base64(value: string): string {
@@ -171,10 +580,11 @@ function wrappedPowerShellScript(body: string): string {
   return `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$utf8 = New-Object System.Text.UTF8Encoding($false)
-[Console]::InputEncoding = $utf8
-[Console]::OutputEncoding = $utf8
-$OutputEncoding = $utf8
+$__mcp_utf8 = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = $__mcp_utf8
+[Console]::OutputEncoding = $__mcp_utf8
+$OutputEncoding = $__mcp_utf8
+Remove-Variable __mcp_utf8 -ErrorAction SilentlyContinue
 if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputRendering = 'PlainText' }
 try {
 ${body}
@@ -224,15 +634,16 @@ function buildProcessControlHooks(token: string): PowerShellHooks {
   const dir = controlDirName(token);
   return {
     before: `
-$controlDirectory = Join-Path ([IO.Path]::GetTempPath()) '${dir}'
-$statePath = Join-Path $controlDirectory 'state'
-[IO.Directory]::CreateDirectory($controlDirectory) | Out-Null
-$controlUtf8 = New-Object Text.UTF8Encoding($false)
-$rootStartedAt = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
-[IO.File]::WriteAllText($statePath, ("$PID $rootStartedAt"), $controlUtf8)
+$__mcp_ctrlDir = Join-Path ([IO.Path]::GetTempPath()) '${dir}'
+$__mcp_statePath = Join-Path $__mcp_ctrlDir 'state'
+[IO.Directory]::CreateDirectory($__mcp_ctrlDir) | Out-Null
+$__mcp_ctrlUtf8 = New-Object Text.UTF8Encoding($false)
+$__mcp_startedAt = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+[IO.File]::WriteAllText($__mcp_statePath, ("$PID $__mcp_startedAt"), $__mcp_ctrlUtf8)
+Remove-Variable __mcp_statePath,__mcp_ctrlUtf8,__mcp_startedAt -ErrorAction SilentlyContinue
 `,
     finally: `
-Remove-Item -LiteralPath $controlDirectory -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $__mcp_ctrlDir -Recurse -Force -ErrorAction SilentlyContinue
 `,
   };
 }
@@ -276,22 +687,28 @@ function buildShellCompletion(token: string): SshRunCompletion {
 
 function buildShellCompletionScript(token: string): string {
   return `
-$completionExitCode = $(if ($commandCompleted) { [string]$commandExitCode } else { '?' })
-$completionFrame = ([char]30 + '${WINDOWS_SHELL_COMPLETION_PREFIX}' + [char]31 + '${token}' + [char]31 + $completionExitCode + [char]30)
-$completionBytes = [Text.Encoding]::UTF8.GetBytes($completionFrame)
-$completionStream = [Console]::OpenStandardError()
-$completionStream.Write($completionBytes, 0, $completionBytes.Length)
-$completionStream.Flush()
+$__mcp_compCode = $(if ($__mcp_completed) { [string]$__mcp_exitCode } else { '?' })
+$__mcp_compFrame = ([char]30 + '${WINDOWS_SHELL_COMPLETION_PREFIX}' + [char]31 + '${token}' + [char]31 + $__mcp_compCode + [char]30)
+$__mcp_compBytes = [Text.Encoding]::UTF8.GetBytes($__mcp_compFrame)
+$__mcp_compStream = [Console]::OpenStandardError()
+$__mcp_compStream.Write($__mcp_compBytes, 0, $__mcp_compBytes.Length)
+$__mcp_compStream.Flush()
 `;
 }
 
 export class WindowsAdapter implements RemoteAdapter {
   readonly platform = "windows" as const;
+  private remoteTempDir?: string;
+  private sftpStageDisabled = false;
 
   constructor(
     private readonly executor: SshExecutor,
     readonly shell: "pwsh" | "powershell",
   ) {}
+
+  get tempDirectory(): string | undefined {
+    return this.remoteTempDir;
+  }
 
   private async runControlledPowerShell(
     buildPlan: (hooks?: PowerShellHooks) => PowerShellExecutionPlan,
@@ -301,42 +718,29 @@ export class WindowsAdapter implements RemoteAdapter {
     const { signal, timeoutSeconds, input: _originalInput, ...restRunOptions } = options;
     if (signal?.aborted) throw new Error("aborted");
 
-    const verifyStdinBootstrap = (res: SshRunResult, bootToken?: string): SshRunResult => {
-      if (bootToken) {
-        const stderrText = res.stderr.toString("utf8");
-        const marker = `Incomplete stdin payload for PowerShell control script [${bootToken}]`;
-        if (stderrText.includes(marker)) {
-          const line =
-            stderrText
-              .split(/\r?\n/)
-              .find((l) => l.includes(marker))
-              ?.trim() ?? marker;
-          throw new Error(line);
-        }
-      }
-      return res;
+    const planContext: RunPowerShellPlanContext = {
+      checked,
+      remoteTempDir: this.remoteTempDir,
+      sftpDisabled: this.sftpStageDisabled,
+      onSftpUnavailable: () => {
+        this.sftpStageDisabled = true;
+      },
+      onSftpTempPathUnusable: () => {
+        this.sftpStageDisabled = true;
+      },
     };
 
     const controlled = signal !== undefined || timeoutSeconds !== undefined;
     if (!controlled) {
       const plan = buildPlan();
-      const runOptions: SshRunOptions = {
-        ...restRunOptions,
-        ...(plan.input !== undefined ? { input: plan.input } : {}),
-      };
-      const res = checked
-        ? await this.executor.runChecked(plan.command, runOptions)
-        : await this.executor.run(plan.command, runOptions);
-      return verifyStdinBootstrap(res, plan.stdinBootstrapToken);
+      return runPowerShellPlan(this.executor, plan, restRunOptions, planContext);
     }
 
     const token = randomBytes(12).toString("hex");
+    const preExecController = new AbortController();
     const transportController = new AbortController();
     const plan = buildPlan(buildProcessControlHooks(token));
-    const runOptions: SshRunOptions = {
-      ...restRunOptions,
-      ...(plan.input !== undefined ? { input: plan.input } : {}),
-    };
+    let mainDispatched = false;
     let stopReason: "aborted" | "timeout" | undefined;
     let stopPromise: Promise<void> | undefined;
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
@@ -344,6 +748,13 @@ export class WindowsAdapter implements RemoteAdapter {
     const requestStop = (reason: "aborted" | "timeout") => {
       if (stopReason) return;
       stopReason = reason;
+      preExecController.abort();
+      if (!mainDispatched) {
+        // Still staging or queued for a channel slot: abort immediately without polling remote
+        // `$statePath` for 3s so the cancelled command can never launch after cleanup gives up.
+        transportController.abort();
+        return;
+      }
       const killAc = new AbortController();
       const killGuard = setTimeout(() => killAc.abort(), 4_500);
       killGuard.unref?.();
@@ -352,6 +763,7 @@ export class WindowsAdapter implements RemoteAdapter {
           timeoutSeconds: 4,
           captureOutput: false,
           signal: killAc.signal,
+          controlPriority: true,
         })
         .then(() => undefined)
         .catch(() => undefined)
@@ -372,15 +784,21 @@ export class WindowsAdapter implements RemoteAdapter {
     let result: SshRunResult | undefined;
     let runError: unknown;
     try {
-      result = checked
-        ? await this.executor.runChecked(plan.command, {
-            ...runOptions,
-            signal: transportController.signal,
-          })
-        : await this.executor.run(plan.command, {
-            ...runOptions,
-            signal: transportController.signal,
-          });
+      result = await runPowerShellPlan(
+        this.executor,
+        plan,
+        {
+          ...restRunOptions,
+          signal: transportController.signal,
+          onDispatched: () => {
+            mainDispatched = true;
+          },
+        },
+        {
+          ...planContext,
+          stageSignal: preExecController.signal,
+        },
+      );
     } catch (error) {
       runError = error;
     } finally {
@@ -395,7 +813,7 @@ export class WindowsAdapter implements RemoteAdapter {
     }
     if (runError) throw runError;
     if (!result) throw new Error("SSH command ended without a result");
-    return verifyStdinBootstrap(result, plan.stdinBootstrapToken);
+    return result;
   }
 
   private runScript(script: string, options: SshRunOptions = {}, checked = true): Promise<SshRunResult> {
@@ -464,7 +882,8 @@ $__o.Flush()${drainHold}
       const body = `
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'PowerShell is not running on Windows' }
 $homePath = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
-$frame = ([char]30 + 'SSH_MCP_WIN_ENV' + [char]31 + $homePath + [char]30)
+$tempPath = [IO.Path]::GetTempPath()
+$frame = ([char]30 + 'SSH_MCP_WIN_ENV' + [char]31 + $homePath + "\`t" + $tempPath + [char]30)
 $bytes = [Text.Encoding]::UTF8.GetBytes($frame)
 $stdout = [Console]::OpenStandardOutput()
 $stdout.Write($bytes, 0, $bytes.Length)
@@ -476,10 +895,19 @@ $stdout.Flush()${drainHold}
       );
       const payload = parseFrame(probe.stdout.toString("utf8"), "SSH_MCP_WIN_ENV");
       if (payload) {
+        const [homeRaw, tempRaw] = payload.split("\t", 2);
+        const home = validateWindowsPath("HOME", homeRaw ?? "");
+        if (tempRaw) {
+          try {
+            this.remoteTempDir = validateWindowsPath("TEMP", tempRaw);
+          } catch {
+            this.remoteTempDir = undefined;
+          }
+        }
         return {
           platform: this.platform,
           shell: this.shell,
-          home: validateWindowsPath("HOME", payload),
+          home,
         };
       }
     }
@@ -846,7 +1274,7 @@ while ($stack.Count -gt 0 -and $count -lt ${safeLimit}) {
       `
 $root = [IO.Path]::GetFullPath(${utf8BytesExpression(remotePath)})
 if (-not [IO.Directory]::Exists($root) -and -not [IO.File]::Exists($root)) { throw "Path not found: $root" }
-$pattern = ${utf8BytesExpression(pattern)}
+$pattern = ${powerShellTextExpression(pattern)}
 $regexPattern = $(if (${options.literal ? "$true" : "$false"}) { [Regex]::Escape($pattern) } else { $pattern })
 $regexOptions = [Text.RegularExpressions.RegexOptions]::CultureInvariant
 if (${options.ignoreCase ? "$true" : "$false"}) { $regexOptions = $regexOptions -bor [Text.RegularExpressions.RegexOptions]::IgnoreCase }
@@ -936,28 +1364,49 @@ while ($files.Count -gt 0 -and $count -lt ${safeLimit}) {
     const completionToken = randomBytes(16).toString("hex");
 
     const buildBody = (hooks?: PowerShellHooks) => {
+      // Pipe the user scriptblock through an explicit steppable `Out-Default` pipeline and
+      // call `.End()` inside `finally` BEFORE emitting the stderr completion frame or executing
+      // `exit $commandExitCode`. Otherwise, top-level `exit` throws PowerShell's `ExitException`
+      // without calling `Out-Default.EndProcessing()`, discarding buffered implicit `Format-Table`
+      // rows (<=4-column `Select-Object` output) AND any trailing `Get-Content` strings queued
+      // behind that open formatting group.
       const commandBody = `
-$commandExitCode = 0
-$commandCompleted = $false
+$__mcp_exitCode = 0
+$__mcp_completed = $false
+$__mcp_outPipe = $null
 try {
-  $targetCwd = ${utf8BytesExpression(cwd)}
-  if (-not [IO.Directory]::Exists($targetCwd)) {
-    throw "Remote cwd does not exist or is inaccessible: $targetCwd"
+  $__mcp_cwd = ${utf8BytesExpression(cwd)}
+  if (-not [IO.Directory]::Exists($__mcp_cwd)) {
+    throw "Remote cwd does not exist or is inaccessible: $__mcp_cwd"
   }
-  Set-Location -LiteralPath $targetCwd
+  Set-Location -LiteralPath $__mcp_cwd
+  Remove-Variable __mcp_cwd -ErrorAction SilentlyContinue
   $global:LASTEXITCODE = 0
-  $cmd = ${utf8BytesExpression(command)}
-  & ([ScriptBlock]::Create($cmd))
+  $__mcp_cmd = ${powerShellTextExpression(command)}
+  $__mcp_outPipe = { Out-Default }.GetSteppablePipeline()
+  $__mcp_outPipe.Begin($true)
+  & ([ScriptBlock]::Create(($__mcp_cmd,(Remove-Variable __mcp_cmd -ErrorAction SilentlyContinue))[0])) | ForEach-Object { [void]$__mcp_outPipe.Process([psobject]$_) }
   if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) {
-    $commandExitCode = [int]$global:LASTEXITCODE
+    $__mcp_exitCode = [int]$global:LASTEXITCODE
   }
-  $commandCompleted = $true
+  $__mcp_completed = $true
 } catch {
   [Console]::Error.WriteLine($_.Exception.Message)
-  $commandExitCode = 1
-  $commandCompleted = $true
+  $__mcp_exitCode = 1
+  $__mcp_completed = $true
+} finally {
+  if ($null -ne $__mcp_outPipe) {
+    try {
+      [void]$__mcp_outPipe.End()
+    } catch {
+      [Console]::Error.WriteLine($_.Exception.Message)
+      if ($__mcp_exitCode -eq 0) { $__mcp_exitCode = 1 }
+    }
+    Remove-Variable __mcp_outPipe -ErrorAction SilentlyContinue
+  }
+  [Console]::Out.Flush()
 }
-if ($commandCompleted) { exit $commandExitCode }
+if ($__mcp_completed) { exit $__mcp_exitCode }
 `;
       const effectiveHooks: PowerShellHooks = {
         before: hooks?.before,

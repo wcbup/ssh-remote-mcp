@@ -46,6 +46,16 @@ export interface SshRunOptions {
   onStdout?: (data: Buffer) => void;
   onStderr?: (data: Buffer) => void;
   completion?: SshRunCompletion;
+  /**
+   * Internal: use dedicated control-channel slots so short-lived remote process-tree/group
+   * cleanup commands never deadlock behind a full pool of user channels.
+   */
+  controlPriority?: boolean;
+  /**
+   * Internal: invoked immediately when the transport dispatches the command onto the wire/child
+   * (after channel-slot wait and any pre-staging complete).
+   */
+  onDispatched?: () => void;
 }
 
 export interface SshRunResult {

@@ -934,6 +934,7 @@ exit 0
     const plan = buildUnixShellExecution(wrappedCommand);
 
     const transportController = new AbortController();
+    let mainDispatched = false;
     let stopReason: "aborted" | "timeout" | undefined;
     let stopPromise: Promise<void> | undefined;
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
@@ -941,6 +942,12 @@ exit 0
     const triggerStop = (reason: "aborted" | "timeout") => {
       if (stopReason) return;
       stopReason = reason;
+      if (!mainDispatched) {
+        // Still queued for a channel slot; abort immediately without polling remote /tmp state
+        // so the cancelled command can never dequeue and launch after cleanup exits.
+        transportController.abort();
+        return;
+      }
       const killAc = new AbortController();
       const killGuard = setTimeout(() => killAc.abort(), 4_500);
       killGuard.unref?.();
@@ -949,6 +956,7 @@ exit 0
           timeoutSeconds: 4,
           captureOutput: false,
           signal: killAc.signal,
+          controlPriority: true,
         })
         .then(() => undefined)
         .catch(() => undefined)
@@ -972,6 +980,9 @@ exit 0
         ...(plan.input !== undefined ? { input: plan.input } : {}),
         signal: transportController.signal,
         maxOutputBytes,
+        onDispatched: () => {
+          mainDispatched = true;
+        },
       });
     } catch (error) {
       runError = error;

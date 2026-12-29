@@ -1243,13 +1243,13 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
   });
 
   it("runs detached background jobs (including >4KB commands) that survive ssh_disconnect and can be tailed and killed", async () => {
-    const fillerStatements = Array.from({ length: 160 }, (_, i) =>
+    const fillerStatements = Array.from({ length: 420 }, (_, i) =>
       IS_WIN
-        ? `$bg_var_${i} = 'bg_segment_${i}_${(i * 4099).toString(36)}'`
-        : `bg_var_${i}='bg_segment_${i}_${(i * 4099).toString(36)}'`,
+        ? `$bg_var_${i} = 'bg_segment_${i}_${(i * 4099).toString(36)}_${(i * 104729).toString(16)}'`
+        : `bg_var_${i}='bg_segment_${i}_${(i * 4099).toString(36)}_${(i * 104729).toString(16)}'`,
     ).join("; ");
     const largeBgCommand = `${fillerStatements}; ${echoCmd("BG_STARTED_LARGE")}; ${sleepCmd(20)}; ${echoCmd("BG_DONE")}`;
-    expect(largeBgCommand.length).toBeGreaterThan(4_000);
+    expect(largeBgCommand.length).toBeGreaterThan(16_000);
 
     const startRes = await mcpClient.callTool({
       name: "ssh_bg_start",
@@ -1265,11 +1265,11 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     expect(job.jobId).toMatch(/^bg-/);
     expect(job.pid).toBeGreaterThan(0);
 
-    // Also verify large >15KB synchronous ssh_exec command over live SSH2 transport (req-f96e2a regression)
-    const execFiller = Array.from({ length: 350 }, (_, i) =>
+    // Also verify large >18KB synchronous ssh_exec command over live SSH2+SFTP transport (req-f96e2a & Win32-OpenSSH zero-stdin regression)
+    const execFiller = Array.from({ length: 420 }, (_, i) =>
       IS_WIN
-        ? `$exec_v_${i} = '排查段_${i}_${(i * 8191).toString(36)}'`
-        : `exec_v_${i}='排查段_${i}_${(i * 8191).toString(36)}'`,
+        ? `$exec_v_${i} = '排查段_${i}_${(i * 8191).toString(36)}_${(i * 104729).toString(16)}'`
+        : `exec_v_${i}='排查段_${i}_${(i * 8191).toString(36)}_${(i * 104729).toString(16)}'`,
     ).join("\n");
     const largeExecRes = await mcpClient.callTool({
       name: "ssh_exec",
@@ -1283,6 +1283,44 @@ describe("Live SSH2 + SFTP + ProxyJump + MCP End-to-End", () => {
     expect(largeExecRes.isError, getText(largeExecRes as never)).not.toBe(true);
     expect(getText(largeExecRes as never)).toContain("LARGE_SSH_EXEC_E2E_OK");
     expect(getText(largeExecRes as never)).not.toContain("--- STDERR");
+
+    // Also verify >18KB ssh_exec on SFTP-disabled host (`nosftp-pw`) falls back to zero-stdin chunked staging cleanly
+    const largeNoSftpRes = await mcpClient.callTool({
+      name: "ssh_exec",
+      arguments: {
+        target: "nosftp-pw",
+        cwd: remoteSandbox,
+        command: `${execFiller}\n${echoCmd("LARGE_NOSFTP_EXEC_OK")}`,
+        ...(IS_WIN ? { shell: "powershell" } : {}),
+      },
+    });
+    expect(largeNoSftpRes.isError, getText(largeNoSftpRes as never)).not.toBe(true);
+    expect(getText(largeNoSftpRes as never)).toContain("LARGE_NOSFTP_EXEC_OK");
+
+    // Verify timeout/cancellation of one ssh_exec channel NEVER tears down sibling concurrent calls on the shared ssh2 connection!
+    const siblingHealthy = mcpClient.callTool({
+      name: "ssh_exec",
+      arguments: {
+        target: "main-box",
+        cwd: remoteSandbox,
+        command: `${sleepCmd(4)}; ${echoCmd("SIBLING_SURVIVED_TIMEOUT")}`,
+        timeout_seconds: 20,
+      },
+    });
+    const doomedTimeout = mcpClient.callTool({
+      name: "ssh_exec",
+      arguments: {
+        target: "main-box",
+        cwd: remoteSandbox,
+        command: sleepCmd(15),
+        timeout_seconds: 1,
+      },
+    });
+    const [doomedRes, siblingRes] = await Promise.all([doomedTimeout, siblingHealthy]);
+    expect(doomedRes.isError).toBe(true);
+    expect(getText(doomedRes as never)).toContain("timed out");
+    expect(siblingRes.isError, getText(siblingRes as never)).not.toBe(true);
+    expect(getText(siblingRes as never)).toContain("SIBLING_SURVIVED_TIMEOUT");
 
     // Disconnect the SSH pool connection completely!
     await mcpClient.callTool({

@@ -367,6 +367,7 @@ export class OpenSshClient implements SshRemoteClient {
       }
 
       this.children.add(child);
+      options.onDispatched?.();
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
       let stdoutBytes = 0;

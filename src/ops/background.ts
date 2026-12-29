@@ -4,7 +4,10 @@ import { buildUnixShellExecution } from "../adapters/unix.js";
 import {
   buildPowerShellExecution,
   encodePowerShell,
+  powerShellTextExpression,
+  runPowerShellPlan,
   utf8BytesExpression,
+  WindowsAdapter,
 } from "../adapters/windows.js";
 import { resolveExplicitRemotePath, shellQuote } from "../config/target.js";
 import type { ConnectionPool, PooledConnection } from "../transport/pool.js";
@@ -232,18 +235,30 @@ $logPath = Join-Path $dir 'output.log'
 $statePath = Join-Path $dir 'state'
 $commandPath = Join-Path $dir 'command.ps1'
 [IO.File]::WriteAllText($logPath, '', $utf8)
-[IO.File]::WriteAllText($commandPath, (${utf8BytesExpression(input.command)}), $utf8Bom)
+[IO.File]::WriteAllText($commandPath, (${powerShellTextExpression(input.command)}), $utf8Bom)
 $proc = Start-Process -FilePath '${psExe}' -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','${encodedRunner}') -WorkingDirectory $cwd -WindowStyle Hidden -PassThru
 $startedTicks = $proc.StartTime.ToUniversalTime().Ticks
 [IO.File]::WriteAllText($statePath, "$($proc.Id) $startedTicks", $utf8)
 [Console]::Out.WriteLine("$($proc.Id)\`t$dir\`t$logPath")
 `;
     const launchPlan = buildPowerShellExecution(shell, launcherScript);
-    const res = await conn.client.runChecked(launchPlan.command, {
-      input: launchPlan.input,
-      timeoutSeconds: 20,
-      signal: options.signal,
-    });
+    const res = await runPowerShellPlan(
+      conn.client,
+      launchPlan,
+      {
+        timeoutSeconds: 20,
+        signal: options.signal,
+      },
+      {
+        checked: true,
+        remoteTempDir:
+          conn.adapter instanceof WindowsAdapter ? conn.adapter.tempDirectory : undefined,
+        sftpDisabled: conn.sftpUnsupported === true,
+        onSftpUnavailable: () => {
+          conn.sftpUnsupported = true;
+        },
+      },
+    );
     const [pidStr, controlDir, logPath] = res.stdout.toString("utf8").trim().split("\t");
     const pid = Number(pidStr);
     if (!Number.isInteger(pid) || !controlDir || !logPath) {
@@ -418,11 +433,23 @@ $stdout.Write($hBytes, 0, $hBytes.Length)
 if ($outBytes.Length -gt 0) { $stdout.Write($outBytes, 0, $outBytes.Length) }
 `;
     const statusPlan = buildPowerShellExecution(record.shell, psScript);
-    const res = await conn.client.runChecked(statusPlan.command, {
-      input: statusPlan.input,
-      timeoutSeconds: 20,
-      signal: options.signal,
-    });
+    const res = await runPowerShellPlan(
+      conn.client,
+      statusPlan,
+      {
+        timeoutSeconds: 20,
+        signal: options.signal,
+      },
+      {
+        checked: true,
+        remoteTempDir:
+          conn.adapter instanceof WindowsAdapter ? conn.adapter.tempDirectory : undefined,
+        sftpDisabled: conn.sftpUnsupported === true,
+        onSftpUnavailable: () => {
+          conn.sftpUnsupported = true;
+        },
+      },
+    );
     const raw = res.stdout.toString("utf8");
     const sep = raw.indexOf("\u001e");
     if (sep === -1) throw new Error("Could not parse Windows background job status");
@@ -557,11 +584,23 @@ if (${cleanup ? "$true" : "$false"}) {
 [Console]::Out.WriteLine("$delivered\`t$alreadyExited\`t$cleaned")
 `;
     const killPlan = buildPowerShellExecution(record.shell, psScript);
-    const res = await conn.client.runChecked(killPlan.command, {
-      input: killPlan.input,
-      timeoutSeconds: 15,
-      signal: options.abortSignal,
-    });
+    const res = await runPowerShellPlan(
+      conn.client,
+      killPlan,
+      {
+        timeoutSeconds: 15,
+        signal: options.abortSignal,
+      },
+      {
+        checked: true,
+        remoteTempDir:
+          conn.adapter instanceof WindowsAdapter ? conn.adapter.tempDirectory : undefined,
+        sftpDisabled: conn.sftpUnsupported === true,
+        onSftpUnavailable: () => {
+          conn.sftpUnsupported = true;
+        },
+      },
+    );
     const [delStr, exitedStr, cleanedStr] = res.stdout.toString("utf8").trim().split("\t");
     const cleanedUp = cleanedStr === "1";
     if (cleanedUp) this.jobs.delete(jobId);
