@@ -153,10 +153,12 @@ function createFaultInjectingPowerShellExecutor(getFault: () => FaultRule | unde
   callCount: () => number;
   lastCommand: () => string;
   sawNonEmptyStdin: () => boolean;
+  stagedFilesSeen: () => string[];
 } {
   let calls = 0;
   let lastCmd = "";
   let anyStdinSent = false;
+  const seenStaged = new Set<string>();
 
   const run = (command: string, options: SshRunOptions = {}): Promise<SshRunResult> => {
     calls++;
@@ -189,6 +191,9 @@ function createFaultInjectingPowerShellExecutor(getFault: () => FaultRule | unde
 
     let stagedDecoded = "";
     const stagedMatch = /'((?:ssh-mcp-ps-)[a-f0-9]+\.gz)'/.exec(outerDecoded);
+    if (stagedMatch?.[1]) {
+      seenStaged.add(stagedMatch[1]);
+    }
     if (
       !isStagingWriteChunk
       && stagedMatch
@@ -274,6 +279,7 @@ function createFaultInjectingPowerShellExecutor(getFault: () => FaultRule | unde
     callCount: () => calls,
     lastCommand: () => lastCmd,
     sawNonEmptyStdin: () => anyStdinSent,
+    stagedFilesSeen: () => [...seenStaged],
     executor: {
       run,
       async runChecked(command, options) {
@@ -1265,7 +1271,7 @@ describe.skipIf(!IS_WIN)(
       writeFileSync(logFile, "line1: init\r\nline2: 奇安信_深信服_TARGET_HIT\r\nline3: done\r\n", "utf8");
 
       let currentFault: FaultRule | undefined;
-      const { executor, callCount, lastCommand, sawNonEmptyStdin } =
+      const { executor, callCount, lastCommand, sawNonEmptyStdin, stagedFilesSeen } =
         createFaultInjectingPowerShellExecutor(() => currentFault);
       const adapter = new WindowsAdapter(executor, "powershell");
 
@@ -1316,13 +1322,16 @@ describe.skipIf(!IS_WIN)(
       expect(execRes.stdout).toContain("奇安信|深信服");
       expect(execRes.stdout).toContain("CHILD_STDIN_EOF_RC=1");
 
-      // Verify zero leftover `ssh-mcp-ps-*.gz` staged files in %TEMP%
-      expect(readdirSync(tmpdir()).filter((n) => n.startsWith("ssh-mcp-ps-"))).toEqual([]);
+      // Verify zero leftover `ssh-mcp-ps-*.gz` staged files produced by this test
+      // (scoped to tracked tokens so parallel Vitest workers like live-ssh-e2e.test.ts staging in %TEMP% never race)
+      expect(stagedFilesSeen().length).toBeGreaterThanOrEqual(1);
+      expect(stagedFilesSeen().filter((n) => existsSync(join(tmpdir(), n)))).toEqual([]);
 
       // 1b. Exercise real cmd.exe /d /s /c DefaultShell launch path with `stdio: ["ignore", ...]` (strictly ZERO stdin!)
       const cmdPlan = buildPowerShellExecution("powershell", `${filler}\nWrite-Output "VIA_CMD_EXE_OK"`);
       expect(cmdPlan.input).toBeUndefined();
       expect(cmdPlan.command.length).toBeLessThan(4_000);
+      expect(cmdPlan.stagedFileName).toBeDefined();
       const runViaCmd = (cmdLine: string) =>
         new Promise<SshRunResult>((resolvePromise, reject) => {
           const child = spawn("cmd.exe", ["/d", "/s", "/c", cmdLine], {
@@ -1356,6 +1365,7 @@ describe.skipIf(!IS_WIN)(
       expect(viaCmdRes.exitCode).toBe(0);
       expect(viaCmdRes.stderr.toString("utf8")).toBe("");
       expect(viaCmdRes.stdout.toString("utf8")).toContain("VIA_CMD_EXE_OK");
+      expect(existsSync(join(tmpdir(), cmdPlan.stagedFileName!))).toBe(false);
 
       // 2. Missing/vanished staged script on unchecked ssh_exec MUST fail closed as REMOTE_ERROR (never fake exitCode 74!)
       currentFault = {
@@ -1390,7 +1400,8 @@ describe.skipIf(!IS_WIN)(
         /Failed to load staged PowerShell control script/,
       );
       expect(classifyError(corruptErr)).toBe("REMOTE_ERROR");
-      expect(readdirSync(tmpdir()).filter((n) => n.startsWith("ssh-mcp-ps-"))).toEqual([]);
+      expect(stagedFilesSeen().length).toBeGreaterThanOrEqual(3);
+      expect(stagedFilesSeen().filter((n) => existsSync(join(tmpdir(), n)))).toEqual([]);
 
       // Whereas a user script genuinely exiting 74 still returns exitCode=74 normally
       const userExit74 = `${filler}\nWrite-Output "USER_74"\nexit 74`;

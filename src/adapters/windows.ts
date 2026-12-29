@@ -172,10 +172,13 @@ export function buildPowerShellExecution(
     stageCommands.push(`${exe} -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encodedChunk}`);
   }
 
+  const deleteRetryLoop =
+    "for($__a=0;$__a -lt 4;$__a++){try{[IO.File]::Delete($__p);break}catch{Start-Sleep -Milliseconds 25}}";
+
   const cleanupScript = [
     "$ProgressPreference='SilentlyContinue'",
     `$__p=Join-Path ([IO.Path]::GetTempPath()) '${stagedFileName}'`,
-    "Remove-Item -LiteralPath $__p -Force -ErrorAction SilentlyContinue",
+    deleteRetryLoop,
   ].join(";");
   const cleanupCommand = `${exe} -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(cleanupScript)}`;
 
@@ -184,7 +187,7 @@ export function buildPowerShellExecution(
     "$ErrorActionPreference='Stop'",
     `$__p=Join-Path ([IO.Path]::GetTempPath()) '${stagedFileName}'`,
     `if(-not [IO.File]::Exists($__p)){[Console]::Error.WriteLine('Missing staged PowerShell control script [${stagedFileName}]');[Console]::Error.Flush();Start-Sleep -Milliseconds 50;exit 74}`,
-    `try{$__fs=$null;for($__a=0;$__a -lt 4;$__a++){try{$__fs=[IO.File]::Open($__p,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]'ReadWrite,Delete');break}catch{if($__a -eq 3){throw};Start-Sleep -Milliseconds 30}};try{$__g=New-Object IO.Compression.GzipStream($__fs,[IO.Compression.CompressionMode]::Decompress);$__r=New-Object IO.StreamReader($__g,[Text.Encoding]::UTF8);try{$__src=$__r.ReadToEnd()}finally{$__r.Dispose();$__g.Dispose()}}finally{if($null -ne $__fs){$__fs.Dispose()}}}catch{[Console]::Error.WriteLine("Failed to load staged PowerShell control script [${stagedFileName}]: $($_.Exception.Message)");[Console]::Error.Flush();Start-Sleep -Milliseconds 50;exit 74}finally{Remove-Item -LiteralPath $__p -Force -ErrorAction SilentlyContinue}`,
+    `try{$__fs=$null;for($__a=0;$__a -lt 4;$__a++){try{$__fs=[IO.File]::Open($__p,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]'ReadWrite,Delete');break}catch{if($__a -eq 3){throw};Start-Sleep -Milliseconds 30}};try{$__g=New-Object IO.Compression.GzipStream($__fs,[IO.Compression.CompressionMode]::Decompress);$__r=New-Object IO.StreamReader($__g,[Text.Encoding]::UTF8);try{$__src=$__r.ReadToEnd()}finally{$__r.Dispose();$__g.Dispose()}}finally{if($null -ne $__fs){$__fs.Dispose()}}}catch{[Console]::Error.WriteLine("Failed to load staged PowerShell control script [${stagedFileName}]: $($_.Exception.Message)");[Console]::Error.Flush();Start-Sleep -Milliseconds 50;exit 74}finally{${deleteRetryLoop}}`,
     "Remove-Variable __p,__fs,__a,__g,__r -ErrorAction SilentlyContinue",
     "&([ScriptBlock]::Create(($__src,(Remove-Variable __src -ErrorAction SilentlyContinue))[0]))",
   ].join(";");
