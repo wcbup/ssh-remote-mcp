@@ -16,6 +16,11 @@
       "password": "env:MY_HOST_SSH_PASSWORD",
       "transport": "ssh2"
     },
+    "su-root-example": {
+      "description": "Shared unprivileged login with automatic su -> root elevation (set becomePassword in secrets.json)",
+      "become": "su",
+      "becomeUser": "root"
+    },
     "cert-host-example": {
       "description": "Host using OpenSSH CertificateFile / hardware security key",
       "transport": "openssh"

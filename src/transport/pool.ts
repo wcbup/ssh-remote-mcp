@@ -3,6 +3,7 @@ import type { RemoteAdapter, RemoteEnvironment, RemoteShell } from "../adapters/
 import { selectRemoteAdapter } from "../adapters/detect.js";
 import {
   PolicyStore,
+  type BecomeMode,
   type EffectiveHostPolicy,
   type EndpointIdentity,
   type ShellPreference,
@@ -15,6 +16,7 @@ import {
   resolveSsh2Connection,
   type Ssh2ConfigResolverOptions,
 } from "../config/ssh-config.js";
+import { createVerifiedBecomeClient } from "./become-client.js";
 import { createSshTransport, type TransportFactoryOptions } from "./factory.js";
 import type { SshClientOptions, SshRemoteClient, TransportKind } from "./types.js";
 
@@ -30,6 +32,7 @@ export interface PooledConnection {
   readonly key: string;
   readonly parsed: ParsedSshTarget;
   policy: EffectiveHostPolicy;
+  readonly resolvedIdentities?: readonly EndpointIdentity[];
   readonly client: SshRemoteClient;
   readonly adapter: RemoteAdapter;
   readonly environment: RemoteEnvironment;
@@ -57,6 +60,7 @@ export interface ConnectionSummary {
   shell: RemoteShell;
   home: string;
   readOnly: boolean;
+  become?: { mode: BecomeMode; user: string };
   connectedAt: string;
   lastUsedAt: string;
   warnings: string[];
@@ -156,16 +160,23 @@ export class ConnectionPool {
   ): EffectiveHostPolicy {
     if (!resolvedTarget) return prePolicy;
     const postPolicy = this.policyStore.getHostPolicy({
-      alias: parsed.raw,
+      alias: resolvedTarget.alias ?? parsed.raw,
       username: resolvedTarget.username,
       host: resolvedTarget.host,
       port: resolvedTarget.port,
     });
+    const become = postPolicy.become ?? prePolicy.become;
+    const becomeUser = postPolicy.become
+      ? (postPolicy.becomeUser ?? prePolicy.becomeUser ?? "root")
+      : prePolicy.become
+        ? (prePolicy.becomeUser ?? "root")
+        : undefined;
     return {
       ...prePolicy,
-      description: prePolicy.description ?? postPolicy.description,
+      description: postPolicy.description ?? prePolicy.description,
       readOnly: prePolicy.readOnly || postPolicy.readOnly,
-      socks5: prePolicy.socks5 ?? postPolicy.socks5,
+      socks5: postPolicy.socks5 ?? prePolicy.socks5,
+      ...(become ? { become, becomeUser } : {}),
     };
   }
 
@@ -197,8 +208,11 @@ export class ConnectionPool {
         port: id.port,
         username: id.username,
         socks5: hopPolicy.socks5 ?? null,
+        become: hopPolicy.become ?? null,
+        becomeUser: hopPolicy.becomeUser ?? null,
         password: creds.password ?? null,
         passphrase: creds.passphrase ?? null,
+        becomePassword: creds.becomePassword ?? null,
       };
     });
     return createHash("sha256")
@@ -209,6 +223,8 @@ export class ConnectionPool {
           sshConfig: effectiveSshConfig ?? null,
           knownHostsFile: policy.knownHostsFile ?? null,
           socks5: policy.socks5 ?? null,
+          become: policy.become ?? null,
+          becomeUser: policy.becomeUser ?? null,
           connectTimeoutSeconds: policy.connectTimeoutSeconds,
           hops: hopRecords,
         }),
@@ -276,7 +292,8 @@ export class ConnectionPool {
     const existing = this.entries.get(key);
     if (existing) {
       if (existing.client.isConnected()) {
-        const resolvedTarget = existing.client.resolvedIdentities?.at(-1);
+        const effIdentities = existing.resolvedIdentities ?? existing.client.resolvedIdentities;
+        const resolvedTarget = effIdentities?.at(-1);
         const mergedPolicy = this.mergeTargetPolicy(parsed, prePolicy, resolvedTarget);
         existing.policy = mergedPolicy;
 
@@ -358,7 +375,7 @@ export class ConnectionPool {
           effectiveTransport,
           effectiveShell,
           effectiveSshConfig,
-          existing.client.resolvedIdentities,
+          existing.resolvedIdentities ?? existing.client.resolvedIdentities,
         );
         if (nextPolicyDigest !== existing.policyConnectionDigest) {
           return true;
@@ -501,9 +518,14 @@ export class ConnectionPool {
         }
       }
 
-      const resolvedIdentities =
+      const rawIdentities =
         client.resolvedIdentities
         ?? (openSshProbedIdentity ? [openSshProbedIdentity] : undefined);
+      const resolvedIdentities = rawIdentities?.map((hop, idx) =>
+        idx === rawIdentities.length - 1
+          ? { ...hop, alias: hop.alias ?? parsed.raw }
+          : hop,
+      );
       const effectivePolicy = this.mergeTargetPolicy(
         parsed,
         prePolicy,
@@ -524,13 +546,34 @@ export class ConnectionPool {
         resolvedIdentities,
       );
 
-      const selected = await this.selectAdapterFn(client, { preference: shellPref });
+      let activeClient: SshRemoteClient = client;
+      if (effectivePolicy.become) {
+        const finalHop = resolvedIdentities?.at(-1);
+        const targetIdentity: EndpointIdentity = finalHop
+          ? { ...finalHop, alias: finalHop.alias ?? parsed.raw }
+          : {
+              alias: parsed.raw,
+              username: parsed.username ?? "",
+              host: parsed.host,
+              port: parsed.port ?? 22,
+            };
+        const targetCreds = this.policyStore.getCredentials(targetIdentity);
+        activeClient = await createVerifiedBecomeClient(client, {
+          mode: effectivePolicy.become,
+          user: effectivePolicy.becomeUser ?? "root",
+          becomePassword: targetCreds.becomePassword,
+          loginPassword: targetCreds.password,
+          targetLabel: parsed.raw,
+        });
+      }
+
+      const selected = await this.selectAdapterFn(activeClient, { preference: shellPref });
       const warnings = [
-        ...(client.compatibilityWarnings ?? []),
+        ...(activeClient.compatibilityWarnings ?? []),
         ...(selected.warnings ?? []),
       ];
-      if (client.fallbackReason) {
-        warnings.push(`Transport fell back to ${client.transport}: ${client.fallbackReason}`);
+      if (activeClient.fallbackReason) {
+        warnings.push(`Transport fell back to ${activeClient.transport}: ${activeClient.fallbackReason}`);
       }
 
       const now = Date.now();
@@ -538,7 +581,8 @@ export class ConnectionPool {
         key,
         parsed,
         policy: effectivePolicy,
-        client,
+        resolvedIdentities,
+        client: activeClient,
         adapter: selected.adapter,
         environment: selected.environment,
         warnings,
@@ -551,7 +595,7 @@ export class ConnectionPool {
       };
 
       // Evict from pool automatically when a persistent transport unexpectedly closes.
-      client.onDisconnect?.(() => {
+      activeClient.onDisconnect?.(() => {
         if (this.entries.get(key) === entry && !entry.client.isConnected()) {
           this.entries.delete(key);
         }
@@ -671,6 +715,14 @@ export class ConnectionPool {
         shell: entry.environment.shell,
         home: entry.environment.home,
         readOnly: entry.policy.readOnly,
+        ...(entry.policy.become
+          ? {
+              become: {
+                mode: entry.policy.become,
+                user: entry.policy.becomeUser ?? "root",
+              },
+            }
+          : {}),
         connectedAt: new Date(entry.connectedAt).toISOString(),
         lastUsedAt: new Date(entry.lastUsedAt).toISOString(),
         warnings: [...entry.warnings],

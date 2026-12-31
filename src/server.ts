@@ -24,7 +24,7 @@ import {
 const pkgJson = createRequire(import.meta.url)("../package.json") as { version?: string };
 
 export const SERVER_NAME = "ssh-remote-mcp";
-export const SERVER_VERSION = pkgJson.version ?? "0.2.4";
+export const SERVER_VERSION = pkgJson.version ?? "0.3.0";
 
 export const MCP_INSTRUCTIONS = [
   "ssh-remote-mcp: Multi-host SSH MCP server for production Linux/Unix and Windows servers.",
@@ -364,6 +364,14 @@ export function createSshMcpServer(
             transport: conn.client.transport,
             reusesConnection: conn.client.reusesConnection,
             readOnly: conn.policy.readOnly,
+            ...(conn.policy.become
+              ? {
+                  become: {
+                    mode: conn.policy.become,
+                    user: conn.policy.becomeUser ?? "root",
+                  },
+                }
+              : {}),
             latencyMs: Date.now() - t0,
             warnings: conn.warnings,
             fallbackReason: conn.client.fallbackReason,

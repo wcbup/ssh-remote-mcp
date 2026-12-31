@@ -44,15 +44,55 @@ function isWindowsSshExecutable(executable: string | undefined): boolean {
   );
 }
 
-let stdinTempCounter = 0;
+interface StdinTempEntry {
+  fd: number;
+  path: string;
+  size: number;
+  closed?: boolean;
+}
 
-function createStdinTempFile(content: string | Buffer): { fd: number; path: string } {
+let stdinTempCounter = 0;
+const activeStdinTemps = new Set<StdinTempEntry>();
+let exitHookRegistered = false;
+
+function disposeStdinTemp(entry: StdinTempEntry): void {
+  if (entry.closed) return;
+  entry.closed = true;
+  activeStdinTemps.delete(entry);
+  try {
+    closeSync(entry.fd);
+  } catch {}
+  try {
+    if (entry.size > 0) {
+      writeFileSync(entry.path, Buffer.alloc(entry.size, 0));
+    }
+  } catch {}
+  try {
+    rmSync(entry.path, { force: true });
+  } catch {}
+}
+
+function registerStdinTempExitHook(): void {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  process.once("exit", () => {
+    for (const entry of [...activeStdinTemps]) {
+      disposeStdinTemp(entry);
+    }
+  });
+}
+
+function createStdinTempFile(content: string | Buffer): StdinTempEntry {
+  registerStdinTempExitHook();
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
   const path = join(
     tmpdir(),
     `ssh-mcp-stdin-${process.pid}-${Date.now()}-${stdinTempCounter++}.tmp`,
   );
-  writeFileSync(path, content, { mode: 0o600 });
-  return { fd: openSync(path, "r"), path };
+  writeFileSync(path, buf, { mode: 0o600 });
+  const entry: StdinTempEntry = { fd: openSync(path, "r"), path, size: buf.length };
+  activeStdinTemps.add(entry);
+  return entry;
 }
 
 export function buildSshArguments(
@@ -331,7 +371,7 @@ export class OpenSshClient implements SshRemoteClient {
       ? { ...process.env, SSHPASS: this.options.sshpassPassword }
       : process.env;
 
-    let stdinTemp: { fd: number; path: string } | undefined;
+    let stdinTemp: StdinTempEntry | undefined;
     if (winSsh && hasInput) {
       stdinTemp = createStdinTempFile(options.input!);
     }
@@ -355,12 +395,8 @@ export class OpenSshClient implements SshRemoteClient {
         });
       } catch (error) {
         if (stdinTemp) {
-          try {
-            closeSync(stdinTemp.fd);
-          } catch {}
-          try {
-            rmSync(stdinTemp.path, { force: true });
-          } catch {}
+          disposeStdinTemp(stdinTemp);
+          stdinTemp = undefined;
         }
         reject(error instanceof Error ? error : new Error(String(error)));
         return;
@@ -431,12 +467,7 @@ export class OpenSshClient implements SshRemoteClient {
         options.signal?.removeEventListener("abort", onAbort);
         this.children.delete(child);
         if (stdinTemp) {
-          try {
-            closeSync(stdinTemp.fd);
-          } catch {}
-          try {
-            rmSync(stdinTemp.path, { force: true });
-          } catch {}
+          disposeStdinTemp(stdinTemp);
           stdinTemp = undefined;
         }
       };

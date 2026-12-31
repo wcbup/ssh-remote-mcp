@@ -1,3 +1,4 @@
+import { BecomeAuthError } from "../transport/become-client.js";
 import {
   InFlightTransportError,
   Ssh2CompatibilityError,
@@ -53,6 +54,7 @@ function fatalProbeFailure(
 ): Error | undefined {
   if (
     value instanceof FatalSshProbeError
+    || value instanceof BecomeAuthError
     || value instanceof Ssh2ConnectionError
     || value instanceof Ssh2CompatibilityError
     || value instanceof InFlightTransportError

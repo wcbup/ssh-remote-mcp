@@ -10,12 +10,20 @@ import { expandLocalPath, parseSshTarget } from "./target.js";
 
 export type TransportPreference = "auto" | "ssh2" | "openssh";
 export type ShellPreference = "auto" | "bash" | "zsh" | "sh" | "pwsh" | "powershell";
+export type BecomeMode = "su" | "sudo";
 
 export interface HostPolicyEntry {
   description?: string;
   readOnly?: boolean;
   transport?: TransportPreference;
   shell?: ShellPreference;
+  /**
+   * Optional automatic privilege escalation on Unix targets ("su" or "sudo").
+   * When set, all 15 MCP tools run transparently as `becomeUser` (default: "root").
+   */
+  become?: BecomeMode;
+  /** Target Unix user for `become` (default: "root"). */
+  becomeUser?: string;
   sshConfig?: string;
   connectTimeoutSeconds?: number;
   knownHostsFile?: string;
@@ -31,11 +39,17 @@ export interface HostPolicyEntry {
   password?: string;
   /** Optional encrypted private-key passphrase or `env:VAR_NAME` reference. */
   passphrase?: string;
+  /**
+   * Optional password for `become` (`root` password for `become: "su"`, or sudo password
+   * for `become: "sudo"`). Strongly prefer putting credentials in secrets.json or `env:...`.
+   */
+  becomePassword?: string;
 }
 
 export interface SecretEntry {
   password?: string;
   passphrase?: string;
+  becomePassword?: string;
   socks5?: string;
 }
 
@@ -63,6 +77,7 @@ export interface EndpointIdentity {
 export interface ResolvedCredentials {
   password?: string;
   passphrase?: string;
+  becomePassword?: string;
 }
 
 export interface EffectiveHostPolicy {
@@ -70,6 +85,8 @@ export interface EffectiveHostPolicy {
   readOnly: boolean;
   transport: TransportPreference;
   shell: ShellPreference;
+  become?: BecomeMode;
+  becomeUser?: string;
   sshConfig?: string;
   connectTimeoutSeconds: number;
   knownHostsFile?: string;
@@ -122,12 +139,26 @@ function assertStrictPermissionsIfPosix(filePath: string, label: string): void {
   }
 }
 
+function sanitizeJsonParseError(error: unknown): string {
+  const msg = error instanceof Error ? error.message : String(error);
+  // Strip V8's embedded raw file excerpt (e.g. `, ..."assword": 'MySecret"...`) so syntax errors
+  // near credentials in secrets.json / hosts.json never leak raw secret substrings.
+  const posMatch = /\bat position \d+(?: \(line \d+ column \d+\))?/i.exec(msg);
+  if (posMatch) {
+    return `Invalid JSON syntax (${posMatch[0]})`;
+  }
+  return "Invalid JSON syntax";
+}
+
 function resolveSecretValue(
-  raw: string | undefined,
+  raw: unknown,
   env: NodeJS.ProcessEnv,
   label: string,
 ): string | undefined {
   if (raw === undefined || raw === "") return undefined;
+  if (typeof raw !== "string") {
+    throw new Error(`Invalid ${label}: credential value must be a string`);
+  }
   if (raw.startsWith("env:")) {
     const varName = raw.slice(4).trim();
     if (!varName) {
@@ -450,20 +481,24 @@ export class PolicyStore {
     try {
       parsed = JSON.parse(raw);
     } catch (error) {
-      throw new Error(
-        `Failed to parse hosts config ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      throw new Error(`Failed to parse hosts config ${filePath}: ${sanitizeJsonParseError(error)}`);
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error(`Hosts config ${filePath} must be a JSON object`);
     }
     const cfg = parsed as HostsConfigFile;
-    // If hosts.json contains any inline literal password/passphrase or credentialed socks5 URI, enforce strict POSIX perms
+    // If hosts.json contains any inline literal password/passphrase/becomePassword or credentialed socks5 URI, enforce strict POSIX perms
     const hasInlineLiteral = Object.values(cfg.hosts ?? {}).some(
       (entry) =>
-        (entry.password && !entry.password.startsWith("env:"))
-        || (entry.passphrase && !entry.passphrase.startsWith("env:"))
-        || (entry.socks5 && !entry.socks5.startsWith("env:") && /\/\/[^/@\s]+@/.test(entry.socks5)),
+        (typeof entry?.password === "string" && entry.password && !entry.password.startsWith("env:"))
+        || (typeof entry?.passphrase === "string" && entry.passphrase && !entry.passphrase.startsWith("env:"))
+        || (typeof entry?.becomePassword === "string"
+          && entry.becomePassword
+          && !entry.becomePassword.startsWith("env:"))
+        || (typeof entry?.socks5 === "string"
+          && entry.socks5
+          && !entry.socks5.startsWith("env:")
+          && /\/\/[^/@\s]+@/.test(entry.socks5)),
     );
     if (hasInlineLiteral) {
       assertStrictPermissionsIfPosix(filePath, "Hosts config with inline credentials");
@@ -479,9 +514,7 @@ export class PolicyStore {
     try {
       parsed = JSON.parse(raw);
     } catch (error) {
-      throw new Error(
-        `Failed to parse secrets file ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      throw new Error(`Failed to parse secrets file ${filePath}: ${sanitizeJsonParseError(error)}`);
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error(`Secrets file ${filePath} must be a JSON object`);
@@ -501,8 +534,8 @@ export class PolicyStore {
   }
 
   private collectKnownSecrets(): void {
-    const addValue = (raw: string | undefined) => {
-      if (!raw) return;
+    const addValue = (raw: unknown) => {
+      if (typeof raw !== "string" || !raw) return;
       if (raw.startsWith("env:")) {
         const val = this.env[raw.slice(4).trim()];
         if (val && val.length >= 3) this.knownSecretValues.add(val);
@@ -510,8 +543,8 @@ export class PolicyStore {
         this.knownSecretValues.add(raw);
       }
     };
-    const addSocksSecrets = (raw: string | undefined) => {
-      if (!raw) return;
+    const addSocksSecrets = (raw: unknown) => {
+      if (typeof raw !== "string" || !raw) return;
       const effective = raw.startsWith("env:") ? this.env[raw.slice(4).trim()] : raw;
       for (const secret of extractInlineUriSecrets(effective)) {
         this.knownSecretValues.add(secret);
@@ -520,16 +553,20 @@ export class PolicyStore {
     for (const entry of Object.values(this._config.hosts ?? {})) {
       addValue(entry.password);
       addValue(entry.passphrase);
+      addValue(entry.becomePassword);
       addSocksSecrets(entry.socks5);
     }
     for (const entry of Object.values(this.secrets.hosts ?? {})) {
       addValue(entry.password);
       addValue(entry.passphrase);
+      addValue(entry.becomePassword);
       addSocksSecrets(entry.socks5);
     }
     for (const [k, v] of Object.entries(this.env)) {
       if (
-        (k.startsWith("SSH_REMOTE_MCP_PASSWORD_") || k.startsWith("SSH_REMOTE_MCP_PASSPHRASE_"))
+        (k.startsWith("SSH_REMOTE_MCP_PASSWORD_")
+          || k.startsWith("SSH_REMOTE_MCP_PASSPHRASE_")
+          || k.startsWith("SSH_REMOTE_MCP_BECOME_PASSWORD_"))
         && v
         && v.length >= 3
       ) {
@@ -561,8 +598,11 @@ export class PolicyStore {
     readOnly: boolean;
     transport?: TransportPreference;
     shell?: ShellPreference;
+    become?: BecomeMode;
+    becomeUser?: string;
     socks5?: string;
     hasPassword: boolean;
+    hasBecomePassword: boolean;
   }> {
     this.assertAllHealthy();
     const names = new Set<string>([
@@ -575,8 +615,11 @@ export class PolicyStore {
       readOnly: boolean;
       transport?: TransportPreference;
       shell?: ShellPreference;
+      become?: BecomeMode;
+      becomeUser?: string;
       socks5?: string;
       hasPassword: boolean;
+      hasBecomePassword: boolean;
     }> = [];
     for (const name of [...names].sort()) {
       const policy = this._config.hosts?.[name];
@@ -594,8 +637,18 @@ export class PolicyStore {
         readOnly: policy?.readOnly === true,
         transport: policy?.transport,
         shell: policy?.shell,
+        ...(policy?.become === "su" || policy?.become === "sudo"
+          ? {
+              become: policy.become,
+              becomeUser:
+                typeof policy.becomeUser === "string" && policy.becomeUser.trim()
+                  ? policy.becomeUser.trim()
+                  : "root",
+            }
+          : {}),
         ...(displaySocks5 ? { socks5: displaySocks5 } : {}),
         hasPassword: Boolean(secret?.password || policy?.password),
+        hasBecomePassword: Boolean(secret?.becomePassword || policy?.becomePassword),
       });
     }
     return result;
@@ -627,7 +680,11 @@ export class PolicyStore {
       : lookupMapCandidates(this.secrets.hosts, endpoint);
     const sshConfigRaw = entry?.sshConfig ?? this.defaultSshConfig;
     const knownHostsRaw = entry?.knownHostsFile;
-    const rawSocks5 = secretEntry?.socks5?.trim() || entry?.socks5?.trim();
+    const rawSocks5Val = secretEntry?.socks5 ?? entry?.socks5;
+    if (rawSocks5Val !== undefined && typeof rawSocks5Val !== "string") {
+      throw new Error(`Invalid socks5 for ${endpoint.alias ?? endpoint.host}: value must be a string`);
+    }
+    const rawSocks5 = rawSocks5Val?.trim();
     const socks5Resolved = resolveSecretValue(
       rawSocks5,
       this.env,
@@ -639,11 +696,28 @@ export class PolicyStore {
       }
       parseSocks5ProxySpec(socks5Resolved);
     }
+    if (entry?.become !== undefined && entry.become !== "su" && entry.become !== "sudo") {
+      throw new Error(
+        `Invalid become mode ${JSON.stringify(entry.become)} for ${endpoint.alias ?? endpoint.host} (expected "su" or "sudo")`,
+      );
+    }
+    if (entry?.becomeUser !== undefined && typeof entry.becomeUser !== "string") {
+      throw new Error(
+        `Invalid becomeUser ${JSON.stringify(entry.becomeUser)} for ${endpoint.alias ?? endpoint.host}: value must be a string`,
+      );
+    }
+    const becomeUser = entry?.become ? (entry.becomeUser?.trim() || "root") : undefined;
+    if (becomeUser !== undefined && !/^[a-zA-Z_][a-zA-Z0-9._-]{0,63}\$?$/.test(becomeUser)) {
+      throw new Error(
+        `Invalid becomeUser ${JSON.stringify(entry?.becomeUser)} for ${endpoint.alias ?? endpoint.host}`,
+      );
+    }
     return {
       description: entry?.description,
       readOnly: entry?.readOnly === true,
       transport: entry?.transport ?? this._config.defaultTransport ?? "auto",
       shell: entry?.shell ?? "auto",
+      ...(entry?.become ? { become: entry.become, becomeUser } : {}),
       sshConfig: sshConfigRaw ? expandLocalPath(sshConfigRaw) : undefined,
       connectTimeoutSeconds: entry?.connectTimeoutSeconds ?? 10,
       knownHostsFile: knownHostsRaw ? expandLocalPath(knownHostsRaw) : undefined,
@@ -666,8 +740,13 @@ export class PolicyStore {
       this.env,
       `passphrase for ${endpoint.alias ?? endpoint.host}`,
     );
+    let becomePassword = resolveSecretValue(
+      secretEntry?.becomePassword ?? hostEntry?.becomePassword,
+      this.env,
+      `becomePassword for ${endpoint.alias ?? endpoint.host}`,
+    );
 
-    // Fallback to SSH_REMOTE_MCP_PASSWORD_<ALIAS> / SSH_REMOTE_MCP_PASSPHRASE_<ALIAS>
+    // Fallback to SSH_REMOTE_MCP_PASSWORD_<ALIAS> / SSH_REMOTE_MCP_PASSPHRASE_<ALIAS> / SSH_REMOTE_MCP_BECOME_PASSWORD_<ALIAS>
     const envTargets = [endpoint.alias, endpoint.host].filter((x): x is string => Boolean(x));
     for (const candidate of envTargets) {
       const key = sanitizeEnvKey(candidate);
@@ -678,12 +757,16 @@ export class PolicyStore {
       if (!passphrase && this.env[`SSH_REMOTE_MCP_PASSPHRASE_${key}`]) {
         passphrase = this.env[`SSH_REMOTE_MCP_PASSPHRASE_${key}`];
       }
+      if (!becomePassword && this.env[`SSH_REMOTE_MCP_BECOME_PASSWORD_${key}`]) {
+        becomePassword = this.env[`SSH_REMOTE_MCP_BECOME_PASSWORD_${key}`];
+      }
     }
 
     if (password && password.length >= 3) this.knownSecretValues.add(password);
     if (passphrase && passphrase.length >= 3) this.knownSecretValues.add(passphrase);
+    if (becomePassword && becomePassword.length >= 3) this.knownSecretValues.add(becomePassword);
 
-    return { password, passphrase };
+    return { password, passphrase, becomePassword };
   }
 
   redact(text: string): string {

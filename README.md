@@ -17,7 +17,7 @@ Connects your coding agent to multiple remote **Linux/Unix** (Bash, Zsh, POSIX `
 - **Dual transport engine**: Persistent `ssh2` primary (resolving `~/.ssh/config` via `ssh -G`, recursive multi-hop `ProxyJump` chains, zero-subprocess native SOCKS5 tunneling plus `ProxyCommand` tunneling such as Cloudflare Tunnel `cloudflared` / AWS SSM / `nc` with full connection multiplexing & SFTP even on Windows, `StrictHostKeyChecking` including `accept-new`, OpenSSH Agent, encrypted key passphrases, and local password credentials) with automatic OpenSSH CLI fallback for `CertificateFile`, `ProxyUseFdpass`, hardware keys, etc.
 - **Zero-restart hot-reload**: Edits to `~/.ssh/config`, `hosts.json` (supporting exact aliases and `*` / `?` wildcards), and `secrets.json` take effect automatically on the next tool call without restarting the MCP server or dropping unaffected connections.
 - **Detached remote background jobs**: Survive SSH disconnects (`setsid` on Unix, hidden detached PowerShell on Windows), support incremental log tailing (`byte_offset`), and terminate the full remote process group / process tree cleanly.
-- **Zero-LLM-secret policy, error diagnostics & audit log**: Passwords and passphrases live strictly in local config/env vars (never in MCP tool parameters), optional per-host `readOnly: true` / `allowHosts` / `denyHosts`, structured error categories (`VALIDATION_ERROR`, `POLICY_BLOCKED`, `CONFLICT`, `AUTH_OR_HOSTKEY_ERROR`, `TRANSPORT_LOST_IN_FLIGHT`, `REMOTE_ERROR`, `MCP_INTERNAL_ERROR`) with `req-xxxxxx` correlation IDs, safe single-retry pre-flight reconnect on stale half-open sockets, and rotating redacted JSONL audit logs (10 MiB rotation).
+- **Zero-LLM-secret policy, privilege escalation, error diagnostics & audit log**: Passwords and passphrases live strictly in local config/env vars (never in MCP tool parameters), optional automatic Unix privilege escalation (`become: "su" | "sudo"` across all 15 tools without remote config changes), optional per-host `readOnly: true` / `allowHosts` / `denyHosts`, structured error categories (`VALIDATION_ERROR`, `POLICY_BLOCKED`, `CONFLICT`, `AUTH_OR_HOSTKEY_ERROR`, `TRANSPORT_LOST_IN_FLIGHT`, `REMOTE_ERROR`, `MCP_INTERNAL_ERROR`) with `req-xxxxxx` correlation IDs, safe single-retry pre-flight reconnect on stale half-open sockets, and rotating redacted JSONL audit logs (10 MiB rotation).
 
 ---
 
@@ -139,6 +139,16 @@ Override with `SSH_REMOTE_MCP_CONFIG`. See [hosts.example.json](./hosts.example.
       "description": "Password-authenticated appliance",
       "password": "env:LEGACY_BOX_SSH_PASS"
     },
+    "shared-prod-app": {
+      "description": "PermitRootLogin=no host with automatic su -> root across all tools",
+      "become": "su",
+      "becomeUser": "root"
+    },
+    "sudo-app-host": {
+      "description": "Automatic sudo -> root across all tools (NOPASSWD or becomePassword)",
+      "become": "sudo",
+      "becomeUser": "root"
+    },
     "cert-auth-host": {
       "description": "Uses OpenSSH CertificateFile / hardware security key",
       "transport": "openssh"
@@ -160,6 +170,10 @@ Optional separate `secrets.json` (same directory, override with `SSH_REMOTE_MCP_
     "deploy@10.0.0.5:2201": {
       "password": "env:DEPLOY_SSH_PASS",
       "passphrase": "env:DEPLOY_KEY_PASSPHRASE"
+    },
+    "shared-prod-app": {
+      "password": "env:SHARED_SSH_PASS",
+      "becomePassword": "env:SHARED_ROOT_PASS"
     }
   }
 }
@@ -168,8 +182,17 @@ Optional separate `secrets.json` (same directory, override with `SSH_REMOTE_MCP_
 You can also pass credentials purely via environment variables using the naming convention:
 - `SSH_REMOTE_MCP_PASSWORD_<ALIAS>` (e.g. `SSH_REMOTE_MCP_PASSWORD_LEGACY_BOX`)
 - `SSH_REMOTE_MCP_PASSPHRASE_<ALIAS>`
+- `SSH_REMOTE_MCP_BECOME_PASSWORD_<ALIAS>`
 
 **Passwords and passphrases are never accepted as MCP tool arguments and are automatically redacted from error messages and audit logs.**
+
+#### Automatic Unix Privilege Escalation (`become: "su" | "sudo"`)
+
+When a Unix target sets `"become": "su"` or `"become": "sudo"` (optional `"becomeUser"`, default `"root"`), all 15 MCP tools (`ssh_read`, `ssh_edit`, `ssh_write`, `ssh_ls`, `ssh_find`, `ssh_grep`, `ssh_upload`, `ssh_download`, `ssh_exec`, `ssh_bg_*`) run transparently as the elevated user without modifying remote `/etc/sudoers` or passing extra tool arguments:
+
+- **`"become": "su"`**: Requires `python3` and `su` on the remote Unix host plus `"becomePassword"` in `secrets.json` (or `SSH_REMOTE_MCP_BECOME_PASSWORD_<ALIAS>`). Uses a short-lived isolated PTY strictly for PAM password entry while keeping `stdin`, `stdout`, and `stderr` on clean binary pipes.
+- **`"become": "sudo"`**: Probes passwordless `sudo -n` automatically first; if a password is required, uses `"becomePassword"` (falling back to the host's SSH `"password"`).
+- File and transfer operations on `become` hosts automatically use elevated binary SSH pipes (with atomic temp-file rename and SHA-256 verification) instead of the unprivileged login user's SFTP subsystem.
 
 ### Environment Variables
 
